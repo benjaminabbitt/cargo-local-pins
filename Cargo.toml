@@ -15,11 +15,11 @@ path = "src/bin/ctxloom-companion-local-pins.rs"
 
 [dependencies]
 # rust-support, pinned by full commit; all its crates at one rev.
-cli-support = { git = "https://github.com/benjaminabbitt/rust-support", rev = "fcad01b0a4a0c6283dd529daf02ece614c429fc1" }
-companion = { git = "https://github.com/benjaminabbitt/rust-support", rev = "fcad01b0a4a0c6283dd529daf02ece614c429fc1" }
-diagnostic = { git = "https://github.com/benjaminabbitt/rust-support", rev = "fcad01b0a4a0c6283dd529daf02ece614c429fc1" }
-exit-code = { git = "https://github.com/benjaminabbitt/rust-support", rev = "fcad01b0a4a0c6283dd529daf02ece614c429fc1" }
-presentation = { git = "https://github.com/benjaminabbitt/rust-support", rev = "fcad01b0a4a0c6283dd529daf02ece614c429fc1" }
+cli-support = { git = "https://github.com/benjaminabbitt/rust-support", rev = "a77441bd388270713afec08cf0729cff3932fa1a" }
+companion = { git = "https://github.com/benjaminabbitt/rust-support", rev = "a77441bd388270713afec08cf0729cff3932fa1a" }
+diagnostic = { git = "https://github.com/benjaminabbitt/rust-support", rev = "a77441bd388270713afec08cf0729cff3932fa1a" }
+exit-code = { git = "https://github.com/benjaminabbitt/rust-support", rev = "a77441bd388270713afec08cf0729cff3932fa1a" }
+presentation = { git = "https://github.com/benjaminabbitt/rust-support", rev = "a77441bd388270713afec08cf0729cff3932fa1a" }
 clap = { version = "4.6", features = ["derive"] }
 dialoguer = "0.12"
 nix = { version = "0.32", features = ["user"] }
@@ -32,7 +32,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 walkdir = "2.5"
 
 [build-dependencies]
-diagnostic = { git = "https://github.com/benjaminabbitt/rust-support", rev = "fcad01b0a4a0c6283dd529daf02ece614c429fc1", features = ["build"] }
+diagnostic = { git = "https://github.com/benjaminabbitt/rust-support", rev = "a77441bd388270713afec08cf0729cff3932fa1a", features = ["build"] }
 
 [dev-dependencies]
 assert_cmd = "2.2"
