@@ -10,3 +10,6 @@ pub const AMBIGUOUS_CHECKOUT: &str = "more than one local checkout matches; choo
 pub const UNKNOWN_PICK: &str = "--pick names no matching checkout";
 pub const UNKNOWN_SELECTION: &str = "names no git dependency or repository of this project";
 pub const PATCH_NOT_USED: &str = "cargo did not use a generated patch";
+
+/// Not an error: the report's note on a checkout older than the pin.
+pub const BEHIND_PIN: &str = "is behind the pinned version";

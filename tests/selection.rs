@@ -185,6 +185,23 @@ fn test_pick_keyed_by_repo_name() {
 }
 
 #[test]
+fn test_bare_pick_by_a_substring_of_the_labels_resolves_all() {
+    let f = Fx::new();
+
+    // "w" is no whole component of any label, but part of wt/alpha, wt/beta.
+    f.run(&["--pick", "w"]).success();
+
+    assert_eq!(
+        f.patched_to("alpha-core"),
+        Some(f.checkout("wt/alpha", "alpha-core"))
+    );
+    assert_eq!(
+        f.patched_to("beta-core"),
+        Some(f.checkout("wt/beta", "beta-core"))
+    );
+}
+
+#[test]
 fn test_pick_matching_no_checkout_anywhere_is_unknown() {
     let f = Fx::new();
 

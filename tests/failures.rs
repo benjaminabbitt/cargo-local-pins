@@ -4,6 +4,7 @@ mod common;
 
 use assert_cmd::Command;
 use common::{clone, consumer, git, upstream};
+use local_pins::errmsg;
 use predicates::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -70,6 +71,25 @@ impl Fx {
             .env("XDG_CONFIG_HOME", self.tmp.path().join("xdg"))
             .env("CARGO_HOME", self.tmp.path().join("cargo-home"))
             .assert()
+    }
+
+    /// `cargo local-pins --format json --yes <args>` against the search path.
+    fn json(&self, args: &[&str]) -> serde_json::Value {
+        let search = self.tmp.path().join("search");
+        let out = Command::cargo_bin("cargo-local-pins")
+            .unwrap()
+            .args(["local-pins", "--format", "json"])
+            .args(args)
+            .args(["--search-path", search.to_str().unwrap()])
+            .current_dir(&self.consumer)
+            .env("XDG_CONFIG_HOME", self.tmp.path().join("xdg"))
+            .env("CARGO_HOME", self.tmp.path().join("cargo-home"))
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&out).unwrap()
     }
 
     fn lock(&self) -> String {
@@ -240,4 +260,46 @@ fn test_unknown_bare_pick_lists_the_checkouts_to_choose_from() {
             .and(predicates::str::contains("dev/dep"))
             .and(predicates::str::contains("wt/dep")),
     );
+}
+
+// Found on taskloom: a checkout behind the pinned version (harp 0.1.1 for a
+// pinned 0.1.2) was patched in without a word. It is still patched (the
+// user chose it) but the report says it is behind.
+#[test]
+fn test_apply_checkout_behind_the_pin_patches_and_warns() {
+    let f = Fx::new();
+    f.bump_checkout("0.0.9");
+
+    f.run(&["--yes"]).success().stdout(
+        predicate::str::contains(errmsg::BEHIND_PIN)
+            .and(predicate::str::contains("0.0.9"))
+            .and(predicate::str::contains("0.1.0")),
+    );
+
+    assert_eq!(f.dep_dir(), Some(f.checkout.clone()));
+}
+
+#[test]
+fn test_apply_checkout_behind_the_pin_reports_both_versions_in_json() {
+    let f = Fx::new();
+    f.bump_checkout("0.0.9");
+
+    let report = f.json(&["--yes"]);
+
+    let row = &report["patched"][0];
+    assert_eq!(row["name"], "dep");
+    assert_eq!(row["behind_pin"]["pinned"], "0.1.0");
+    assert_eq!(row["behind_pin"]["checkout"], "0.0.9");
+}
+
+#[test]
+fn test_apply_checkout_at_or_ahead_of_the_pin_does_not_warn() {
+    let f = Fx::new();
+    f.bump_checkout("0.1.1");
+
+    f.run(&["--yes"])
+        .success()
+        .stdout(predicate::str::contains(errmsg::BEHIND_PIN).not());
+    let report = f.json(&["--yes"]);
+    assert!(report["patched"][0]["behind_pin"].is_null(), "{report}");
 }

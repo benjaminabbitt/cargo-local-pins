@@ -97,7 +97,34 @@ mod tests {
         assert_eq!(select(&c, Some("dev")), Selection::One(&c[0]));
         assert_eq!(select(&c, Some("mid")), Selection::One(&c[2]));
         assert_eq!(select(&c, Some("a/mid")), Selection::One(&c[2]));
-        assert_eq!(select(&c, Some("de")), Selection::UnknownPick);
+        assert_eq!(select(&c, Some("de")), Selection::One(&c[0]));
+    }
+
+    #[test]
+    fn test_select_pick_falls_back_to_a_substring_of_the_label() {
+        let c = [co("w/rust-support"), co("w/rust-support--extract-substrate")];
+
+        assert_eq!(
+            select(&c, Some("extract-substrate")),
+            Selection::One(&c[1])
+        );
+    }
+
+    #[test]
+    fn test_select_whole_component_match_beats_a_substring_match() {
+        let c = [co("w/rust-support"), co("w/rust-support--extract-substrate")];
+
+        assert_eq!(select(&c, Some("rust-support")), Selection::One(&c[0]));
+    }
+
+    #[test]
+    fn test_select_substring_matching_several_is_ambiguous() {
+        let c = [co("w/r--a1"), co("w/r--a2"), co("w/q")];
+
+        assert_eq!(
+            select(&c, Some("--a")),
+            Selection::Ambiguous(vec![&c[0], &c[1]])
+        );
     }
 
     #[test]
