@@ -364,6 +364,8 @@ struct ClearReport {
     /// The patch file removed, or null when there was none.
     removed: Option<String>,
     patch_file: String,
+    /// The Cargo.lock put back as it was before the first patch, or null.
+    restored_lock: Option<String>,
 }
 
 impl Render for ClearReport {
@@ -373,26 +375,67 @@ impl Render for ClearReport {
 
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
         match &self.removed {
-            Some(path) => writeln!(out, "removed {path}"),
-            None => writeln!(out, "no patch file at {}", self.patch_file),
+            Some(path) => writeln!(out, "removed {path}")?,
+            None => writeln!(out, "no patch file at {}", self.patch_file)?,
         }
+        if let Some(lock) = &self.restored_lock {
+            writeln!(out, "restored {lock} as it was before patching")?;
+        }
+        Ok(())
     }
 }
 
 fn run_clear(format: Format) -> Result<(), Failure> {
-    let patch_file = workspace_root()?.join(".cargo").join(PATCH_FILE);
+    let root = workspace_root()?;
+    let patch_file = root.join(".cargo").join(PATCH_FILE);
     let removed = if patch_file.exists() {
         fs::remove_file(&patch_file).map_err(|e| io("removing the patch file", e))?;
         Some(patch_file.display().to_string())
     } else {
         None
     };
+    let lock = root.join("Cargo.lock");
+    let restored_lock = match saved_lock_path(&root) {
+        Some(saved) if saved.exists() => {
+            fs::copy(&saved, &lock).map_err(|e| io("restoring Cargo.lock", e))?;
+            fs::remove_file(&saved).map_err(|e| io("removing the saved Cargo.lock", e))?;
+            Some(lock.display().to_string())
+        }
+        _ => None,
+    };
     emit(
         format,
         &ClearReport {
             removed,
             patch_file: patch_file.display().to_string(),
+            restored_lock,
         },
+    )
+}
+
+/// Where the workspace's Cargo.lock from before its first patch is kept:
+/// inside the checkout's git directory (never committed, per worktree, and
+/// not cleaned by `cargo clean`), under the workspace's path in the
+/// checkout. None outside a git checkout.
+fn saved_lock_path(root: &Path) -> Option<PathBuf> {
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let git_dir = git(&["rev-parse", "--absolute-git-dir"])?;
+    let prefix = git(&["rev-parse", "--show-prefix"])?;
+    Some(
+        PathBuf::from(git_dir)
+            .join("local-pins")
+            .join(prefix)
+            .join("Cargo.lock"),
     )
 }
 
@@ -787,6 +830,14 @@ fn write(root: &Path, patch_file: &Path, text: &str, patches: &[Patch]) -> Resul
         restore(patch_file, previous.as_deref()).map_err(|e| io("restoring the patch file", e))?;
         restore(&lock, previous_lock.as_deref()).map_err(|e| io("restoring Cargo.lock", e))?;
         return Err(e);
+    }
+    // The first patch: keep the lock from before it, for `clear`.
+    if let (None, Some(bytes), Some(saved)) = (&previous, &previous_lock, saved_lock_path(root))
+        && !saved.exists()
+    {
+        fs::create_dir_all(saved.parent().unwrap_or(root))
+            .map_err(|e| io("saving Cargo.lock", e))?;
+        fs::write(&saved, bytes).map_err(|e| io("saving Cargo.lock", e))?;
     }
     Ok(())
 }

@@ -49,8 +49,9 @@ run:
         - Pin a PUSHED rev: Cargo fetches the pinned source even when it is
           patched, so a rev only a local checkout has never resolves. Push the
           dependency, then bump the pin in its own commit.
-        - Before committing: `cargo local-pins clear` and restore Cargo.lock
-          (`git checkout Cargo.lock`), so no path-resolved lock is committed.
+        - Before committing: `cargo local-pins clear`. It removes the patch
+          file and puts Cargo.lock back as it was before the first patch, so
+          no path-resolved lock is committed.
 
 init:
   tooling: "local-pins: install `cargo-local-pins` and `ctxloom-companion-local-pins` with `just install` in a local-pins checkout (cargo install --path <checkout> --locked)."

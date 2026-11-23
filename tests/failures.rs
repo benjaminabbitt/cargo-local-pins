@@ -59,6 +59,18 @@ impl Fx {
             .assert()
     }
 
+    /// `cargo local-pins --format text <args>`, with no search path.
+    fn bare(&self, args: &[&str]) -> assert_cmd::assert::Assert {
+        Command::cargo_bin("cargo-local-pins")
+            .unwrap()
+            .args(["local-pins", "--format", "text"])
+            .args(args)
+            .current_dir(&self.consumer)
+            .env("XDG_CONFIG_HOME", self.tmp.path().join("xdg"))
+            .env("CARGO_HOME", self.tmp.path().join("cargo-home"))
+            .assert()
+    }
+
     fn lock(&self) -> String {
         fs::read_to_string(self.consumer.join("Cargo.lock")).unwrap()
     }
@@ -67,6 +79,23 @@ impl Fx {
     fn bump_checkout(&self, version: &str) {
         set_version(&self.checkout.join("Cargo.toml"), version);
         git(&self.checkout, &["commit", "-q", "-am", "bump"]);
+    }
+
+    /// Bump the checkout's `dep` from whatever version it has to `version`.
+    fn bump_checkout_again(&self, version: &str) {
+        let manifest = self.checkout.join("Cargo.toml");
+        let text = fs::read_to_string(&manifest).unwrap();
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("version = "))
+            .unwrap()
+            .to_string();
+        fs::write(
+            &manifest,
+            text.replacen(&line, &format!("version = \"{version}\""), 1),
+        )
+        .unwrap();
+        git(&self.checkout, &["commit", "-q", "-am", "bump again"]);
     }
 
     /// The directory cargo now resolves `dep` from, None while from git.
@@ -144,4 +173,55 @@ fn test_apply_checkout_a_minor_version_ahead_takes() {
     f.run(&["--yes"]).success();
 
     assert_eq!(f.dep_dir(), Some(f.checkout.clone()));
+}
+
+// Found on ctxloom: after `clear`, Cargo re-resolved the lock from scratch
+// and it drifted from the original (other versions of windows-sys and
+// heck). `clear` must put back the lock exactly as it was before the first
+// patch, with no cargo run needed in between.
+#[test]
+fn test_clear_restores_the_lock_from_before_patching() {
+    let f = Fx::new();
+    f.bump_checkout("0.1.1");
+    let before = f.lock();
+    f.run(&["--yes"]).success();
+    assert_ne!(f.lock(), before, "the patch changed the lock");
+
+    f.bare(&["clear"]).success();
+
+    assert_eq!(f.lock(), before);
+}
+
+#[test]
+fn test_clear_after_two_applies_restores_the_first_lock() {
+    let f = Fx::new();
+    f.bump_checkout("0.1.1");
+    let before = f.lock();
+    f.run(&["--yes"]).success();
+    f.bump_checkout_again("0.1.2");
+    f.run(&["--yes"]).success();
+
+    f.bare(&["clear"]).success();
+
+    assert_eq!(f.lock(), before);
+}
+
+#[test]
+fn test_failed_first_apply_leaves_nothing_for_clear_to_restore() {
+    let f = Fx::new();
+    let manifest = f.consumer.join("Cargo.toml");
+    let text = fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("rev =", "version = \"0.1\", rev =");
+    fs::write(&manifest, text).unwrap();
+    f.cargo(&["generate-lockfile"]);
+    f.bump_checkout("0.2.0");
+    f.run(&["--yes"]).failure();
+    // The lock changes for reasons of its own after the failed apply.
+    let changed = format!("{}# edited\n", f.lock());
+    fs::write(f.consumer.join("Cargo.lock"), &changed).unwrap();
+
+    f.bare(&["clear"]).success();
+
+    assert_eq!(f.lock(), changed, "no saved lock from a failed apply");
 }
