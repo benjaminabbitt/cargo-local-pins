@@ -6,7 +6,7 @@ description = "Patch a project's pinned git dependencies with local checkouts, t
 license = "MIT OR Apache-2.0"
 
 [[bin]]
-name = "local-pins"
+name = "cargo-local-pins"
 path = "src/main.rs"
 
 [dependencies]

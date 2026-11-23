@@ -4,7 +4,7 @@
 //!   upstream/        a committed repo holding crate `dep`  (the pinned git source)
 //!   search/...       clones of upstream, whose `origin` is upstream's file:// URL
 //!   consumer/        a crate depending on `dep = { git = <upstream>, rev = <head> }`
-//! and runs `local-pins` in `consumer/`. stdin is not a terminal, so the tool
+//! and runs `cargo local-pins` in `consumer/`. stdin is not a terminal, so the tool
 //! never prompts.
 
 mod common;
@@ -43,10 +43,13 @@ impl Fixture {
         self.search().join(label)
     }
 
-    /// The binary, run in `dir`, isolated from the user's config and cargo home.
+    /// The binary, run in `dir` as cargo runs a subcommand (`cargo local-pins
+    /// ...` execs `cargo-local-pins local-pins ...`), isolated from the user's
+    /// config and cargo home.
     fn cmd_in(&self, dir: &Path) -> Command {
-        let mut cmd = Command::cargo_bin("local-pins").unwrap();
-        cmd.current_dir(dir)
+        let mut cmd = Command::cargo_bin("cargo-local-pins").unwrap();
+        cmd.arg("local-pins")
+            .current_dir(dir)
             .env("XDG_CONFIG_HOME", self.tmp.path().join("xdg"))
             .env("CARGO_HOME", self.tmp.path().join("cargo-home"))
             .env_remove("RUST_LOG");
