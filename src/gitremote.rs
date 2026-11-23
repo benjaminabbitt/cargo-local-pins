@@ -72,9 +72,22 @@ fn trim_path(path: &str) -> Option<&str> {
     usable.then_some(path)
 }
 
+/// A repository's short name: the last path segment of its URL, without
+/// `.git`, as written (`https://github.com/o/rust-support.git` is
+/// `rust-support`). `None` when `url` has no path.
+pub fn repo_name(url: &str) -> Option<String> {
+    let _ = url;
+    todo!()
+}
+
+/// Whether `name` names the repository at `url` (case-insensitively).
+pub fn names_repo(url: &str, name: &str) -> bool {
+    repo_name(url).is_some_and(|r| r.eq_ignore_ascii_case(name))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::canonical;
+    use super::{canonical, names_repo, repo_name};
 
     fn key(url: &str) -> String {
         canonical(url).unwrap_or_else(|| panic!("no key for {url}"))
@@ -147,6 +160,30 @@ mod tests {
             key("https://github.com/o/r2")
         );
         assert_ne!(key("https://github.com/o/r"), key("https://gitlab.com/o/r"));
+    }
+
+    #[test]
+    fn test_repo_name_is_last_segment_without_dot_git() {
+        for url in [
+            "https://github.com/o/rust-support",
+            "https://github.com/o/rust-support.git",
+            "https://github.com/o/rust-support/",
+            "git+https://github.com/o/rust-support?rev=abc#abc",
+            "git@github.com:o/rust-support.git",
+            "file:///srv/git/rust-support",
+        ] {
+            assert_eq!(repo_name(url).as_deref(), Some("rust-support"), "{url}");
+        }
+        assert_eq!(repo_name("https://github.com/"), None);
+    }
+
+    #[test]
+    fn test_names_repo_ignores_case() {
+        assert!(names_repo(
+            "https://github.com/o/Rust-Support",
+            "rust-support"
+        ));
+        assert!(!names_repo("https://github.com/o/rust-support", "rust"));
     }
 
     #[test]

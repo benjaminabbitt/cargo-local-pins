@@ -7,4 +7,5 @@ pub const BAD_CONFIG: &str = "could not parse the local-pins config file";
 pub const BAD_CARGO_CONFIG: &str = "could not parse .cargo/config.toml";
 pub const AMBIGUOUS_CHECKOUT: &str = "more than one local checkout matches; choose one with --pick";
 pub const UNKNOWN_PICK: &str = "--pick names no matching checkout";
+pub const UNKNOWN_SELECTION: &str = "names no git dependency or repository of this project";
 pub const PATCH_NOT_USED: &str = "cargo did not use a generated patch";

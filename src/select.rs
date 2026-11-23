@@ -1,8 +1,8 @@
 //! Choose which checkout patches a dependency when several match.
 //!
-//! A `--pick` value names a checkout by its label, or by any trailing run of
-//! whole label components (`r-wt` picks `work/r-wt`). It must select exactly
-//! one candidate.
+//! A `--pick` value names a checkout by its label, or by any contiguous run
+//! of whole label components (`r-wt` picks `work/r-wt`, `work` picks
+//! `work/r`). It must select exactly one candidate.
 
 use crate::scan::Checkout;
 
@@ -87,6 +87,16 @@ mod tests {
         let c = [co("work/r"), co("play/r-wt")];
 
         assert_eq!(select(&c, Some("r-wt")), Selection::One(&c[1]));
+    }
+
+    #[test]
+    fn test_select_pick_by_leading_or_middle_components() {
+        let c = [co("dev/r"), co("wt/r"), co("a/mid/r")];
+
+        assert_eq!(select(&c, Some("dev")), Selection::One(&c[0]));
+        assert_eq!(select(&c, Some("mid")), Selection::One(&c[2]));
+        assert_eq!(select(&c, Some("a/mid")), Selection::One(&c[2]));
+        assert_eq!(select(&c, Some("de")), Selection::UnknownPick);
     }
 
     #[test]

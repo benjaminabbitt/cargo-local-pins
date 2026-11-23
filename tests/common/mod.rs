@@ -85,3 +85,45 @@ pub fn consumer(dir: &Path, dep: &str, url: &str, rev: &str) -> PathBuf {
     repo(dir, &[]);
     dir.to_path_buf()
 }
+
+/// A committed upstream repo whose root is a workspace holding one member
+/// crate per name; returns (file URL, head rev).
+pub fn upstream_ws(dir: &Path, crates: &[&str]) -> (String, String) {
+    repo(dir, &[]);
+    let members: Vec<String> = crates.iter().map(|c| format!("\"{c}\"")).collect();
+    fs::write(
+        dir.join("Cargo.toml"),
+        format!(
+            "[workspace]\nmembers = [{}]\nresolver = \"2\"\n",
+            members.join(", ")
+        ),
+    )
+    .unwrap();
+    for c in crates {
+        lib_crate(&dir.join(c), c);
+    }
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", "init"]);
+    let rev = git(dir, &["rev-parse", "HEAD"]);
+    (format!("file://{}", dir.display()), rev)
+}
+
+/// A binary crate `consumer` at `dir` depending on each (crate, url, rev).
+pub fn consumer_of(dir: &Path, deps: &[(&str, &str, &str)]) -> PathBuf {
+    fs::create_dir_all(dir.join("src")).unwrap();
+    let lines: Vec<String> = deps
+        .iter()
+        .map(|(name, url, rev)| format!("{name} = {{ git = \"{url}\", rev = \"{rev}\" }}"))
+        .collect();
+    fs::write(
+        dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{}\n",
+            lines.join("\n")
+        ),
+    )
+    .unwrap();
+    fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    repo(dir, &[]);
+    dir.to_path_buf()
+}

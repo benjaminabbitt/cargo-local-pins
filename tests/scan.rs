@@ -196,3 +196,29 @@ fn test_index_lookup_unknown_remote_is_empty() {
 
     assert!(index.lookup("https://github.com/o/r").is_empty());
 }
+
+#[test]
+fn test_scan_skips_submodule_checkouts_but_keeps_worktrees() {
+    let tmp = TempDir::new().unwrap();
+    let outer = repo(
+        &tmp.path().join("outer"),
+        &[("origin", "https://x.example/outer")],
+    );
+    // A submodule's .git is a file pointing into the superproject's modules/.
+    let sub = outer.join("vendor/lib");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join(".git"), "gitdir: ../../.git/modules/vendor/lib\n").unwrap();
+    // A worktree's .git is a file pointing into the main repo's worktrees/.
+    let wt = tmp.path().join("outer-wt");
+    fs::create_dir_all(&wt).unwrap();
+    fs::write(
+        wt.join(".git"),
+        format!("gitdir: {}/.git/worktrees/outer-wt\n", outer.display()),
+    )
+    .unwrap();
+
+    let found = scan(&[tmp.path().to_path_buf()]);
+
+    let labels: Vec<_> = found.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(labels, vec!["outer", "outer-wt"]);
+}
