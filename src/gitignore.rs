@@ -8,8 +8,22 @@ pub const ENTRY: &str = "/.cargo/local-pins.toml";
 /// whitespace). `existing` is `None` when there is no `.gitignore`. Appending
 /// never joins onto an unterminated last line.
 pub fn ensure_ignored(existing: Option<&str>) -> Option<String> {
-    let _ = existing;
-    todo!()
+    let text = existing.unwrap_or_default();
+    let unrooted = ENTRY.trim_start_matches('/');
+    if text
+        .lines()
+        .map(str::trim)
+        .any(|l| l == ENTRY || l == unrooted)
+    {
+        return None;
+    }
+    let mut out = text.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(ENTRY);
+    out.push('\n');
+    Some(out)
 }
 
 #[cfg(test)]

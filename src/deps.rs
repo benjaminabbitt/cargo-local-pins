@@ -1,6 +1,8 @@
 //! The git-sourced packages in a project's resolved dependency graph, read
 //! from `cargo metadata --format-version 1` output.
 
+use std::collections::BTreeSet;
+
 use thiserror::Error;
 
 use crate::errmsg;
@@ -24,8 +26,23 @@ pub enum DepsError {
 /// included, sorted. Workspace members and registry or path packages are
 /// left out.
 pub fn git_deps(metadata_json: &str) -> Result<Vec<GitDep>, DepsError> {
-    let _ = metadata_json;
-    todo!()
+    let meta: serde_json::Value =
+        serde_json::from_str(metadata_json).map_err(|e| DepsError::BadMetadata(e.to_string()))?;
+    let packages = meta["packages"]
+        .as_array()
+        .ok_or_else(|| DepsError::BadMetadata("no packages array".into()))?;
+    let deps: BTreeSet<GitDep> = packages
+        .iter()
+        .filter_map(|p| {
+            let source = p["source"].as_str()?.strip_prefix("git+")?;
+            let url = source.split(['?', '#']).next()?;
+            Some(GitDep {
+                name: p["name"].as_str()?.to_string(),
+                url: url.to_string(),
+            })
+        })
+        .collect();
+    Ok(deps.into_iter().collect())
 }
 
 #[cfg(test)]

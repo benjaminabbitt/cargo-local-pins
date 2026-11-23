@@ -14,7 +14,7 @@ fn test_scan_finds_checkout_with_its_remote() {
         &[("origin", "https://github.com/o/proj.git")],
     );
 
-    let found = scan(&[root.clone()]);
+    let found = scan(std::slice::from_ref(&root));
 
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].path, root.join("proj"));

@@ -4,12 +4,33 @@
 
 use std::path::{Path, PathBuf};
 
+use walkdir::WalkDir;
+
+use crate::scan::skipped;
+
 /// The directory of the `Cargo.toml` whose `[package] name` is `name`,
 /// searching `checkout` recursively but not `target`, hidden directories or
 /// nested checkouts. `None` when no such package is there.
 pub fn find_package(checkout: &Path, name: &str) -> Option<PathBuf> {
-    let _ = (checkout, name);
-    todo!()
+    WalkDir::new(checkout)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| {
+            e.depth() == 0
+                || !(skipped(e) || (e.file_type().is_dir() && e.path().join(".git").exists()))
+        })
+        .flatten()
+        .filter(|e| e.file_type().is_file() && e.file_name() == "Cargo.toml")
+        .find(|e| package_name(e.path()).as_deref() == Some(name))
+        .and_then(|e| e.path().parent().map(Path::to_path_buf))
+}
+
+fn package_name(manifest: &Path) -> Option<String> {
+    let doc: toml_edit::DocumentMut = std::fs::read_to_string(manifest).ok()?.parse().ok()?;
+    doc.get("package")?
+        .get("name")?
+        .as_str()
+        .map(str::to_string)
 }
 
 #[cfg(test)]

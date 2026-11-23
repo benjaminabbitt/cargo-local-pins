@@ -9,8 +9,63 @@
 
 /// The canonical key of `url`, or `None` when it is not a git URL we can read.
 pub fn canonical(url: &str) -> Option<String> {
-    let _ = url;
-    todo!()
+    let url = url.trim();
+    let url = url.strip_prefix("git+").unwrap_or(url);
+    let (host, port, path) = if let Some((scheme, rest)) = url.split_once("://") {
+        let scheme = scheme.to_ascii_lowercase();
+        let rest = rest.split(['?', '#']).next().unwrap_or_default();
+        if scheme == "file" {
+            let path = trim_path(rest)?;
+            return path.starts_with('/').then(|| format!("file{path}"));
+        }
+        let default_port = match scheme.as_str() {
+            "https" => "443",
+            "http" => "80",
+            "ssh" => "22",
+            "git" => "9418",
+            _ => return None,
+        };
+        let (authority, path) = rest.split_once('/')?;
+        let hostport = authority.rsplit('@').next().unwrap_or_default();
+        let (host, port) = match hostport.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => (h, Some(p)),
+            _ => (hostport, None),
+        };
+        (host, port.filter(|p| *p != default_port), path)
+    } else {
+        // scp-like: [user@]host:path
+        let (left, path) = url.split_once(':')?;
+        if left.contains('/') || path.starts_with("//") {
+            return None;
+        }
+        (left.rsplit('@').next().unwrap_or_default(), None, path)
+    };
+    if host.is_empty() || host.contains(char::is_whitespace) {
+        return None;
+    }
+    let path = trim_path(path)?;
+    let path = path.trim_start_matches('/');
+    let host = host.to_ascii_lowercase();
+    let key = match port {
+        Some(port) => format!("{host}:{port}/{path}"),
+        None => format!("{host}/{path}"),
+    };
+    Some(if host == "github.com" {
+        key.to_lowercase()
+    } else {
+        key
+    })
+}
+
+/// `path` without trailing `/` and `.git`; `None` when nothing usable is left.
+fn trim_path(path: &str) -> Option<&str> {
+    let path = path.trim_end_matches('/');
+    let path = path
+        .strip_suffix(".git")
+        .unwrap_or(path)
+        .trim_end_matches('/');
+    let usable = !path.trim_start_matches('/').is_empty() && !path.contains(char::is_whitespace);
+    usable.then_some(path)
 }
 
 #[cfg(test)]

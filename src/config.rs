@@ -32,19 +32,57 @@ pub enum ConfigError {
 
 /// The current user's home directory from the password database.
 pub fn real_home() -> PathBuf {
-    todo!()
+    nix::unistd::User::from_uid(nix::unistd::getuid())
+        .ok()
+        .flatten()
+        .map(|u| u.dir)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("/"))
 }
 
 /// Where the config file lives.
 pub fn config_path(home: &Path, xdg_config_home: Option<&Path>) -> PathBuf {
-    let _ = (home, xdg_config_home);
-    todo!()
+    xdg_config_home
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join(".config"))
+        .join("local-pins/config.toml")
 }
 
 /// Parse the config file's text (`None` when there is no file).
 pub fn parse(text: Option<&str>, home: &Path) -> Result<Config, ConfigError> {
-    let _ = (text, home);
-    todo!()
+    let default = || Config {
+        search_paths: vec![home.to_path_buf()],
+    };
+    let Some(text) = text else {
+        return Ok(default());
+    };
+    let doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e: toml_edit::TomlError| ConfigError::Parse(e.to_string()))?;
+    let Some(item) = doc.get("search_paths") else {
+        return Ok(default());
+    };
+    let array = item
+        .as_array()
+        .ok_or_else(|| ConfigError::Parse("search_paths must be an array of strings".into()))?;
+    let search_paths = array
+        .iter()
+        .map(|v| {
+            v.as_str().map(|s| resolve(s, home)).ok_or_else(|| {
+                ConfigError::Parse("search_paths must be an array of strings".into())
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Config { search_paths })
+}
+
+/// `~`, `~/x` and relative paths against `home`; absolute paths as given.
+pub fn resolve(path: &str, home: &Path) -> PathBuf {
+    match path.strip_prefix('~') {
+        Some("") => home.to_path_buf(),
+        Some(rest) if rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
+        _ => home.join(path),
+    }
 }
 
 #[cfg(test)]

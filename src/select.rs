@@ -19,8 +19,27 @@ pub enum Selection<'a> {
 }
 
 pub fn select<'a>(candidates: &'a [Checkout], pick: Option<&str>) -> Selection<'a> {
-    let _ = (candidates, pick);
-    todo!()
+    if candidates.is_empty() {
+        return Selection::None;
+    }
+    let matched: Vec<&Checkout> = match pick {
+        None => candidates.iter().collect(),
+        Some(pick) => candidates
+            .iter()
+            .filter(|c| picks(&c.label, pick))
+            .collect(),
+    };
+    match matched.as_slice() {
+        [] => Selection::UnknownPick,
+        [one] => Selection::One(one),
+        _ => Selection::Ambiguous(matched),
+    }
+}
+
+/// Whether `pick` is `label` or a trailing run of its whole components.
+pub fn picks(label: &str, pick: &str) -> bool {
+    let pick = pick.trim_matches('/');
+    !pick.is_empty() && (label == pick || label.ends_with(&format!("/{pick}")))
 }
 
 #[cfg(test)]

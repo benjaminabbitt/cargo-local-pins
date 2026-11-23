@@ -5,6 +5,7 @@
 //! appended last: Cargo gives later includes precedence over earlier ones.
 
 use thiserror::Error;
+use toml_edit::{Array, DocumentMut, InlineTable, Value};
 
 use crate::errmsg;
 
@@ -22,8 +23,42 @@ pub enum CargoConfigError {
 /// formatting in `existing` are preserved. `existing` is `None` when the file
 /// does not exist.
 pub fn ensure_include(existing: Option<&str>) -> Result<Option<String>, CargoConfigError> {
-    let _ = existing;
-    todo!()
+    let mut doc: DocumentMut = existing
+        .unwrap_or_default()
+        .parse()
+        .map_err(|e: toml_edit::TomlError| CargoConfigError::Parse(e.to_string()))?;
+    let mut ours = InlineTable::new();
+    ours.insert("path", PATCH_FILE.into());
+    ours.insert("optional", true.into());
+    ours.fmt();
+
+    let mut includes = match doc.get("include") {
+        None => Array::new(),
+        Some(item) => match item.as_value() {
+            Some(Value::String(s)) if s.value() == PATCH_FILE => return Ok(None),
+            Some(Value::String(s)) => Array::from_iter([s.value().as_str()]),
+            Some(Value::Array(a)) if a.iter().any(names_patch_file) => return Ok(None),
+            Some(Value::Array(a)) => a.clone(),
+            _ => {
+                return Err(CargoConfigError::Parse(
+                    "include must be a string or an array".into(),
+                ));
+            }
+        },
+    };
+    includes.push(ours);
+    includes.fmt();
+    doc.insert("include", toml_edit::value(includes));
+    doc.sort_values_by(|a, _, b, _| (a.get() != "include").cmp(&(b.get() != "include")));
+    Ok(Some(doc.to_string()))
+}
+
+fn names_patch_file(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.value() == PATCH_FILE,
+        Value::InlineTable(t) => t.get("path").and_then(Value::as_str) == Some(PATCH_FILE),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
