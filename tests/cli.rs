@@ -11,6 +11,7 @@ mod common;
 
 use assert_cmd::Command;
 use common::{clone, consumer, upstream};
+use local_pins::errmsg;
 use local_pins::render::{Patch, render};
 use predicates::prelude::*;
 use std::fs;
@@ -160,6 +161,64 @@ fn test_apply_twice_changes_nothing_the_second_time() {
             f.read(".gitignore")
         ),
         before
+    );
+}
+
+#[test]
+fn test_apply_says_it_added_the_include_and_the_gitignore_entry() {
+    let f = Fixture::new(&["dev/dep"]);
+
+    f.apply(&["--yes"]).success().stdout(
+        predicate::str::contains(errmsg::INCLUDE_ADDED)
+            .and(predicate::str::contains(errmsg::GITIGNORE_ADDED)),
+    );
+}
+
+#[test]
+fn test_apply_again_does_not_repeat_the_include_notice() {
+    let f = Fixture::new(&["dev/dep"]);
+    f.apply(&["--yes"]).success();
+
+    f.apply(&["--yes"]).success().stdout(
+        predicate::str::contains(errmsg::INCLUDE_ADDED)
+            .not()
+            .and(predicate::str::contains(errmsg::GITIGNORE_ADDED).not()),
+    );
+}
+
+#[test]
+fn test_apply_dry_run_says_it_would_add_the_include() {
+    let f = Fixture::new(&["dev/dep"]);
+
+    f.apply(&["--dry-run"])
+        .success()
+        .stdout(predicate::str::contains(errmsg::INCLUDE_ADDED));
+
+    assert_eq!(f.read(".cargo/config.toml"), None);
+}
+
+#[test]
+fn test_apply_json_lists_the_config_files_it_edited() {
+    let f = Fixture::new(&["dev/dep"]);
+    let search = f.search();
+
+    let out = Command::cargo_bin("cargo-local-pins")
+        .unwrap()
+        .args(["local-pins", "--format", "json", "--yes"])
+        .args(["--search-path", search.to_str().unwrap()])
+        .current_dir(&f.consumer)
+        .env("XDG_CONFIG_HOME", f.tmp.path().join("xdg"))
+        .env("CARGO_HOME", f.tmp.path().join("cargo-home"))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+
+    assert_eq!(
+        v["config_edits"],
+        serde_json::json!([".cargo/config.toml", ".gitignore"])
     );
 }
 

@@ -13,3 +13,9 @@ pub const PATCH_NOT_USED: &str = "cargo did not use a generated patch";
 
 /// Not an error: the report's note on a checkout older than the pin.
 pub const BEHIND_PIN: &str = "is behind the pinned version";
+pub const PATCHED_LOCK: &str =
+    "Cargo.lock resolves git dependencies from a local path, not their pins";
+/// Not an error: the report's note that apply edited a config file.
+pub const INCLUDE_ADDED: &str =
+    "added the optional include of local-pins.toml to .cargo/config.toml";
+pub const GITIGNORE_ADDED: &str = "added /.cargo/local-pins.toml to .gitignore";
