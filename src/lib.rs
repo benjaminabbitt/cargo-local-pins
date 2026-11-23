@@ -4,10 +4,14 @@
 //! optional `include` in the project's `.cargo/config.toml`, so the committed
 //! manifest and the committed config never carry a local path.
 
+pub use error::{EN_US, Error};
+
 pub mod cargo_config;
+pub mod cli;
 pub mod config;
 pub mod deps;
 pub mod errmsg;
+pub mod error;
 pub mod gitignore;
 pub mod gitremote;
 pub mod locate;
@@ -19,4 +23,4 @@ pub mod select;
 /// The loadout document `loadout --format yaml` prints: what local-pins
 /// contributes to an agent session (a `run:` fragment) and to setup
 /// (`init: tooling`).
-pub const LOADOUT: &str = "";
+pub const LOADOUT: &str = include_str!("loadout.yaml");

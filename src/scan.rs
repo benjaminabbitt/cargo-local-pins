@@ -91,8 +91,22 @@ fn find_checkouts(root: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// A directory with a `.git` directory, or a `.git` file that is not a
+/// submodule's (a submodule's points into its superproject's `modules/`).
 fn is_checkout(dir: &Path) -> bool {
-    dir.join(".git").exists()
+    let dot_git = dir.join(".git");
+    if dot_git.is_dir() {
+        return true;
+    }
+    match std::fs::read_to_string(&dot_git) {
+        Ok(text) => !text
+            .trim()
+            .trim_start_matches("gitdir:")
+            .trim()
+            .replace('\\', "/")
+            .contains("/modules/"),
+        Err(_) => false,
+    }
 }
 
 /// `f` over `items` on a pool of threads, results in input order. Reading

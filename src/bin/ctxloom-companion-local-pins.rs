@@ -2,6 +2,6 @@
 //! looks for on `PATH`. The same commands as `cargo local-pins`, without the
 //! cargo subcommand's leading `local-pins` argument.
 
-fn main() {
-    todo!()
+fn main() -> std::process::ExitCode {
+    local_pins::cli::main(local_pins::cli::Mode::Companion)
 }

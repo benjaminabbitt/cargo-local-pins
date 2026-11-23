@@ -36,10 +36,11 @@ pub fn select<'a>(candidates: &'a [Checkout], pick: Option<&str>) -> Selection<'
     }
 }
 
-/// Whether `pick` is `label` or a trailing run of its whole components.
+/// Whether `pick` is a contiguous run of `label`'s whole components.
 pub fn picks(label: &str, pick: &str) -> bool {
-    let pick = pick.trim_matches('/');
-    !pick.is_empty() && (label == pick || label.ends_with(&format!("/{pick}")))
+    let pick: Vec<&str> = pick.split('/').filter(|c| !c.is_empty()).collect();
+    let label: Vec<&str> = label.split('/').collect();
+    !pick.is_empty() && label.windows(pick.len()).any(|run| run == pick.as_slice())
 }
 
 #[cfg(test)]

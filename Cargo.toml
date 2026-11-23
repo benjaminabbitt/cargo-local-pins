@@ -14,6 +14,12 @@ name = "ctxloom-companion-local-pins"
 path = "src/bin/ctxloom-companion-local-pins.rs"
 
 [dependencies]
+# rust-support, pinned by full commit; all its crates at one rev.
+cli-support = { git = "https://github.com/benjaminabbitt/rust-support", rev = "fcad01b0a4a0c6283dd529daf02ece614c429fc1" }
+companion = { git = "https://github.com/benjaminabbitt/rust-support", rev = "fcad01b0a4a0c6283dd529daf02ece614c429fc1" }
+diagnostic = { git = "https://github.com/benjaminabbitt/rust-support", rev = "fcad01b0a4a0c6283dd529daf02ece614c429fc1" }
+exit-code = { git = "https://github.com/benjaminabbitt/rust-support", rev = "fcad01b0a4a0c6283dd529daf02ece614c429fc1" }
+presentation = { git = "https://github.com/benjaminabbitt/rust-support", rev = "fcad01b0a4a0c6283dd529daf02ece614c429fc1" }
 clap = { version = "4.6", features = ["derive"] }
 dialoguer = "0.12"
 nix = { version = "0.32", features = ["user"] }
@@ -24,6 +30,9 @@ toml_edit = "0.25"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 walkdir = "2.5"
+
+[build-dependencies]
+diagnostic = { git = "https://github.com/benjaminabbitt/rust-support", rev = "fcad01b0a4a0c6283dd529daf02ece614c429fc1", features = ["build"] }
 
 [dev-dependencies]
 assert_cmd = "2.2"

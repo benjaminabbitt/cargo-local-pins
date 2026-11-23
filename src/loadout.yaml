@@ -1,0 +1,56 @@
+# local-pins' loadout: what local-pins contributes to an agent session,
+# printed by `ctxloom-companion-local-pins loadout --format yaml` (and
+# `cargo local-pins loadout`). `run:` is consumed every session; `init:` once
+# at setup. This file is the single source of truth for what local-pins
+# says about itself.
+
+run:
+  version: 0.1.0
+  tags:
+    - rust
+    - cargo
+    - dependencies
+  author: local-pins
+
+  description: |
+    Builds a Rust project against local checkouts of the repositories it
+    pins by git rev: `cargo local-pins` finds checkouts under the search path
+    by their git remotes and writes the gitignored `.cargo/local-pins.toml`
+    of `[patch]` path entries, pulled in by an optional `include` in
+    `.cargo/config.toml`. Nothing machine-local is ever committed.
+
+  fragments:
+    local-pins:
+      premise: You are about to build or test a Rust project against a local,
+        unpushed change in another repository it depends on by git pin, to
+        point a git dependency at a local checkout, or to undo that before
+        committing.
+      tags:
+        - rust
+        - cargo
+      content: |
+        # local-pins: develop against local checkouts of git dependencies
+
+        A crate from another repository is a git dependency pinned by full
+        commit. To build against a local checkout of it, do not edit
+        Cargo.toml: run `cargo local-pins`.
+
+        - `cargo local-pins <repo-or-crate>...` patches only those (a repo is
+          its URL's last segment, e.g. `rust-support`); with no names, every
+          git dependency that has a local checkout.
+        - Several checkouts of one repo: choose with `--pick <label>` (any
+          run of the checkout's path components, e.g. `--pick main`), or
+          `--pick <repo-or-crate>=<label>`. Without a terminal it refuses
+          (exit 48) and lists the choices.
+        - `--dry-run` shows the plan; off a terminal it writes only with
+          `--yes`. Output is json off a terminal; `--format text` for words.
+        - `cargo local-pins scan` lists checkouts on the search path;
+          `cargo local-pins clear` removes the patch file.
+        - Pin a PUSHED rev: Cargo fetches the pinned source even when it is
+          patched, so a rev only a local checkout has never resolves. Push the
+          dependency, then bump the pin in its own commit.
+        - Before committing: `cargo local-pins clear` and restore Cargo.lock
+          (`git checkout Cargo.lock`), so no path-resolved lock is committed.
+
+init:
+  tooling: "local-pins: install `cargo-local-pins` and `ctxloom-companion-local-pins` with `just install` in a local-pins checkout (cargo install --path <checkout> --locked)."

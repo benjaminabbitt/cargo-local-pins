@@ -33,14 +33,7 @@ pub fn git_deps(metadata_json: &str) -> Result<Vec<GitDep>, DepsError> {
         .ok_or_else(|| DepsError::BadMetadata("no packages array".into()))?;
     let deps: BTreeSet<GitDep> = packages
         .iter()
-        .filter_map(|p| {
-            let source = p["source"].as_str()?.strip_prefix("git+")?;
-            let url = source.split(['?', '#']).next()?;
-            Some(GitDep {
-                name: p["name"].as_str()?.to_string(),
-                url: url.to_string(),
-            })
-        })
+        .filter_map(|p| git_dep(p["name"].as_str()?, p["source"].as_str()?))
         .collect();
     Ok(deps.into_iter().collect())
 }
@@ -50,16 +43,43 @@ pub fn git_deps(metadata_json: &str) -> Result<Vec<GitDep>, DepsError> {
 /// exists only locally is no obstacle): every workspace member's
 /// dependencies whose `source` is git, by package name, deduped and sorted.
 pub fn declared_git_deps(no_deps_metadata_json: &str) -> Result<Vec<GitDep>, DepsError> {
-    let _ = no_deps_metadata_json;
-    todo!()
+    let meta: serde_json::Value = serde_json::from_str(no_deps_metadata_json)
+        .map_err(|e| DepsError::BadMetadata(e.to_string()))?;
+    let packages = meta["packages"]
+        .as_array()
+        .ok_or_else(|| DepsError::BadMetadata("no packages array".into()))?;
+    let deps: BTreeSet<GitDep> = packages
+        .iter()
+        .flat_map(|p| p["dependencies"].as_array().into_iter().flatten())
+        .filter_map(|d| git_dep(d["name"].as_str()?, d["source"].as_str()?))
+        .collect();
+    Ok(deps.into_iter().collect())
+}
+
+/// A package `name` from `source`, when the source is git.
+fn git_dep(name: &str, source: &str) -> Option<GitDep> {
+    let url = source.strip_prefix("git+")?.split(['?', '#']).next()?;
+    Some(GitDep {
+        name: name.to_string(),
+        url: url.to_string(),
+    })
 }
 
 /// The git packages a `Cargo.lock` holds, direct and transitive: each
 /// `[[package]]` whose `source` is git, deduped and sorted. Text that does
 /// not parse as a lock is an error.
 pub fn locked_git_deps(lock: &str) -> Result<Vec<GitDep>, DepsError> {
-    let _ = lock;
-    todo!()
+    let doc: toml_edit::DocumentMut = lock
+        .parse()
+        .map_err(|e: toml_edit::TomlError| DepsError::BadMetadata(e.to_string()))?;
+    let deps: BTreeSet<GitDep> = doc
+        .get("package")
+        .and_then(|p| p.as_array_of_tables())
+        .into_iter()
+        .flatten()
+        .filter_map(|p| git_dep(p.get("name")?.as_str()?, p.get("source")?.as_str()?))
+        .collect();
+    Ok(deps.into_iter().collect())
 }
 
 #[cfg(test)]

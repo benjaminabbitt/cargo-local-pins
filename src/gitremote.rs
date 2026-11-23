@@ -76,8 +76,12 @@ fn trim_path(path: &str) -> Option<&str> {
 /// `.git`, as written (`https://github.com/o/rust-support.git` is
 /// `rust-support`). `None` when `url` has no path.
 pub fn repo_name(url: &str) -> Option<String> {
-    let _ = url;
-    todo!()
+    canonical(url)?;
+    let url = url.trim();
+    let url = url.strip_prefix("git+").unwrap_or(url);
+    let url = url.split(['?', '#']).next().unwrap_or_default();
+    let path = trim_path(url)?;
+    path.rsplit(['/', ':']).next().map(str::to_string)
 }
 
 /// Whether `name` names the repository at `url` (case-insensitively).

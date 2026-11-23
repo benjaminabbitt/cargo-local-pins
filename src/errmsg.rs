@@ -1,4 +1,5 @@
-//! User-facing error messages.
+//! The fixed English of the errors, as their catalog messages
+//! (`locales/en-US/messages.ftl`) say it; tests match on these.
 
 pub const NOT_A_CARGO_PROJECT: &str = "no Cargo.toml in this directory";
 pub const CARGO_METADATA_FAILED: &str = "cargo metadata failed";

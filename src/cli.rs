@@ -1,0 +1,852 @@
+//! The command line, shared by both programs: `cargo-local-pins` (run as
+//! `cargo local-pins ...`, which passes `local-pins` first) and
+//! `ctxloom-companion-local-pins` (the same commands, under the name a
+//! companion host looks for).
+//!
+//! ```text
+//! cargo local-pins [NAME]... [--search-path DIR]... [--pick [KEY=]LABEL]... [--yes] [--dry-run]
+//! cargo local-pins scan [--search-path DIR]...
+//! cargo local-pins clear
+//! cargo local-pins version
+//! cargo local-pins loadout
+//! ```
+//!
+//! Every command takes `--format text|json` (json when stdout is not a
+//! terminal); `loadout` speaks only yaml.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use clap::{Args, Parser, Subcommand};
+use cli_support::{Failure, ReportText, report_failure};
+use companion::{Asked, Version};
+use exit_code::Exit;
+use presentation::{Catalog, Format, Render, render};
+use serde::Serialize;
+use tracing::info;
+
+use crate::cargo_config::{self, PATCH_FILE};
+use crate::deps::{GitDep, declared_git_deps, locked_git_deps};
+use crate::error::{Error, io};
+use crate::gitremote::{canonical, names_repo, repo_name};
+use crate::locate::find_package;
+use crate::render::{Patch, render as render_patch};
+use crate::scan::{Checkout, Index, scan};
+use crate::select::{self, Selection, select};
+use crate::{EN_US, LOADOUT, config, gitignore, logmsg};
+
+const PROGRAM: &str = "local-pins";
+const UNUSED_PATCH_WARNING: &str = "was not used in the crate graph";
+
+/// Which program is running.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// `cargo-local-pins`, as cargo runs a subcommand.
+    Cargo,
+    /// `ctxloom-companion-local-pins`.
+    Companion,
+}
+
+#[derive(Parser)]
+#[command(name = "cargo", bin_name = "cargo")]
+enum CargoLine {
+    /// Patch pinned git dependencies with local checkouts
+    #[command(name = PROGRAM, version)]
+    LocalPins(Cli),
+}
+
+#[derive(Parser)]
+#[command(name = "ctxloom-companion-local-pins", version)]
+struct CompanionLine {
+    #[command(flatten)]
+    cli: Cli,
+}
+
+#[derive(Args)]
+struct Cli {
+    /// Output format: text, or json (the default when stdout is not a terminal)
+    #[arg(long, global = true, value_name = "FORMAT")]
+    format: Option<String>,
+    #[command(subcommand)]
+    command: Option<Cmd>,
+    #[command(flatten)]
+    apply: ApplyArgs,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// List the checkouts on the search path: label, path, remote
+    Scan {
+        #[command(flatten)]
+        search: SearchArgs,
+    },
+    /// Remove the generated patch file
+    Clear,
+    /// Print the name and version
+    Version,
+    /// Print what local-pins contributes to an agent session (yaml)
+    Loadout,
+}
+
+#[derive(Args)]
+struct SearchArgs {
+    /// Directory to search for checkouts (repeatable; replaces the configured search path)
+    #[arg(long = "search-path", value_name = "DIR")]
+    search_paths: Vec<PathBuf>,
+}
+
+#[derive(Args)]
+struct ApplyArgs {
+    /// Patch only these: a repository (its URL's last segment) or a crate (default: all)
+    #[arg(value_name = "NAME")]
+    names: Vec<String>,
+    #[command(flatten)]
+    search: SearchArgs,
+    /// Choose among checkouts: LABEL (any run of its path components), or REPO=LABEL / CRATE=LABEL (repeatable)
+    #[arg(long, value_name = "[KEY=]LABEL")]
+    pick: Vec<String>,
+    /// Write without asking
+    #[arg(long, short)]
+    yes: bool,
+    /// Print what would be written and write nothing
+    #[arg(long)]
+    dry_run: bool,
+}
+
+impl From<Error> for Failure {
+    fn from(e: Error) -> Failure {
+        Failure::of(e)
+    }
+}
+
+/// Run the program the way `mode` names, on the process's arguments.
+pub fn main(mode: Mode) -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+    let mut args: Vec<String> = std::env::args().collect();
+    let parsed = match mode {
+        Mode::Cargo => {
+            // `cargo local-pins ...` runs `cargo-local-pins local-pins ...`;
+            // accept a direct `cargo-local-pins ...` too.
+            if args.get(1).map(String::as_str) != Some(PROGRAM) {
+                args.insert(1, PROGRAM.into());
+            }
+            CargoLine::try_parse_from(args).map(|CargoLine::LocalPins(cli)| cli)
+        }
+        Mode::Companion => CompanionLine::try_parse_from(args).map(|line| line.cli),
+    };
+    let cli = match parsed {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            return Exit::usage(e.use_stderr()).process(false);
+        }
+    };
+    let stdout_is_terminal = io::stdout().is_terminal();
+    let default_format = Format::choose(false, None, stdout_is_terminal);
+    let catalog = Catalog::en_us(&[EN_US, companion::EN_US]).expect("the catalogs load");
+    let result = run(cli, default_format);
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err((failure, format)) => {
+            let _ = report_failure(
+                PROGRAM,
+                format,
+                ReportText::Prefixed,
+                &catalog,
+                &*failure.cause,
+                &mut io::stderr(),
+            );
+            failure.exit.process(false)
+        }
+    }
+}
+
+fn run(cli: Cli, default_format: Format) -> Result<(), (Failure, Format)> {
+    let asked = match cli.format.as_deref().map(str::parse::<Asked>) {
+        None => None,
+        Some(Ok(asked)) => Some(asked),
+        Some(Err(unknown)) => return Err((refused(unknown), default_format)),
+    };
+    let format = match asked {
+        Some(Asked::Format(f)) => f,
+        _ => default_format,
+    };
+    let with_format = |r: Result<(), Failure>| r.map_err(|f| (f, format));
+    match cli.command {
+        Some(Cmd::Loadout) => {
+            with_format(companion::loadout(asked, LOADOUT, &mut io::stdout()).map_err(Failure::of))
+        }
+        // Every other command speaks text or json; yaml is refused.
+        _ if asked == Some(Asked::Yaml) => Err((
+            refused(presentation::UnknownFormat {
+                value: "yaml".into(),
+            }),
+            default_format,
+        )),
+        Some(Cmd::Version) => with_format(emit(
+            format,
+            &Version {
+                name: PROGRAM,
+                version: env!("CARGO_PKG_VERSION"),
+                lock_protocol: 0,
+            },
+        )),
+        Some(Cmd::Scan { search }) => with_format(run_scan(&search, format)),
+        Some(Cmd::Clear) => with_format(run_clear(format)),
+        None => with_format(run_apply(&cli.apply, format)),
+    }
+}
+
+/// A usage error: refused.
+fn refused(cause: impl diagnostic::Diagnostic + 'static) -> Failure {
+    Failure {
+        cause: Box::new(cause),
+        exit: Exit::REFUSED,
+        refusals: Vec::new(),
+    }
+}
+
+fn emit(format: Format, view: &impl Render) -> Result<(), Failure> {
+    render(&mut io::stdout(), format, view).map_err(|e| Failure::of(io("writing the answer", e)))
+}
+
+// ---- cargo -----------------------------------------------------------------
+
+fn cargo() -> Command {
+    Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+}
+
+/// The workspace root: where `.cargo/` and `.gitignore` go.
+fn workspace_root() -> Result<PathBuf, Error> {
+    let out = cargo()
+        .args(["locate-project", "--workspace", "--message-format", "plain"])
+        .output()
+        .map_err(|e| io("running cargo", e))?;
+    if !out.status.success() {
+        return Err(Error::NotACargoProject {
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    let manifest = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    Ok(manifest.parent().unwrap_or(Path::new(".")).to_path_buf())
+}
+
+struct Metadata {
+    json: String,
+    stderr: String,
+}
+
+fn metadata(extra: &[&str]) -> Result<Metadata, Error> {
+    let out = cargo()
+        .args(["metadata", "--format-version", "1"])
+        .args(extra)
+        .output()
+        .map_err(|e| io("running cargo", e))?;
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    if !out.status.success() {
+        return Err(Error::CargoMetadataFailed {
+            detail: stderr.trim().to_string(),
+        });
+    }
+    Ok(Metadata {
+        json: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr,
+    })
+}
+
+/// Every git package of the project, read without resolving its graph (so
+/// a crate only a local checkout has is no obstacle): what the manifests
+/// declare, what the lock holds, and what the patch file already patches
+/// (a patched package's lock entry has no git source).
+fn project_git_deps(root: &Path, patch_file: &Path) -> Result<Vec<GitDep>, Error> {
+    let bad = |e: crate::deps::DepsError| Error::BadMetadata {
+        detail: e.to_string(),
+    };
+    let mut deps: BTreeSet<GitDep> = declared_git_deps(&metadata(&["--no-deps"])?.json)
+        .map_err(bad)?
+        .into_iter()
+        .collect();
+    if let Ok(lock) = fs::read_to_string(root.join("Cargo.lock")) {
+        deps.extend(locked_git_deps(&lock).map_err(bad)?);
+    }
+    if let Ok(text) = fs::read_to_string(patch_file) {
+        deps.extend(patched(&text));
+    }
+    Ok(deps.into_iter().collect())
+}
+
+/// The packages a patch file patches.
+fn patched(text: &str) -> Vec<GitDep> {
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return Vec::new();
+    };
+    let Some(sources) = doc.get("patch").and_then(|p| p.as_table_like()) else {
+        return Vec::new();
+    };
+    sources
+        .iter()
+        .filter_map(|(url, entries)| Some((url, entries.as_table_like()?)))
+        .flat_map(|(url, entries)| {
+            entries.iter().map(move |(name, _)| GitDep {
+                name: name.to_string(),
+                url: url.to_string(),
+            })
+        })
+        .collect()
+}
+
+// ---- search path -----------------------------------------------------------
+
+fn search_paths(args: &SearchArgs) -> Result<Vec<PathBuf>, Error> {
+    if !args.search_paths.is_empty() {
+        return Ok(args.search_paths.clone());
+    }
+    let home = config::real_home();
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    let path = config::config_path(&home, xdg.as_deref());
+    let text = fs::read_to_string(&path).ok();
+    config::parse(text.as_deref(), &home)
+        .map(|c| c.search_paths)
+        .map_err(|e| Error::BadConfig {
+            detail: e.to_string(),
+        })
+}
+
+// ---- scan ------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct ScanRow {
+    label: String,
+    path: String,
+    remotes: Vec<String>,
+}
+
+struct ScanReport(Vec<ScanRow>);
+
+impl Render for ScanReport {
+    fn json(&self) -> impl Serialize + '_ {
+        &self.0
+    }
+
+    /// One `label<TAB>path<TAB>remote` line per remote.
+    fn text(&self, out: &mut dyn Write) -> io::Result<()> {
+        for row in &self.0 {
+            for remote in &row.remotes {
+                writeln!(out, "{}\t{}\t{remote}", row.label, row.path)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn run_scan(search: &SearchArgs, format: Format) -> Result<(), Failure> {
+    let rows = scan(&search_paths(search)?)
+        .into_iter()
+        .map(|c| ScanRow {
+            label: c.label,
+            path: c.path.display().to_string(),
+            remotes: c.remotes,
+        })
+        .collect();
+    emit(format, &ScanReport(rows))
+}
+
+// ---- clear -----------------------------------------------------------------
+
+#[derive(Serialize)]
+struct ClearReport {
+    /// The patch file removed, or null when there was none.
+    removed: Option<String>,
+    patch_file: String,
+}
+
+impl Render for ClearReport {
+    fn json(&self) -> impl Serialize + '_ {
+        self
+    }
+
+    fn text(&self, out: &mut dyn Write) -> io::Result<()> {
+        match &self.removed {
+            Some(path) => writeln!(out, "removed {path}"),
+            None => writeln!(out, "no patch file at {}", self.patch_file),
+        }
+    }
+}
+
+fn run_clear(format: Format) -> Result<(), Failure> {
+    let patch_file = workspace_root()?.join(".cargo").join(PATCH_FILE);
+    let removed = if patch_file.exists() {
+        fs::remove_file(&patch_file).map_err(|e| io("removing the patch file", e))?;
+        Some(patch_file.display().to_string())
+    } else {
+        None
+    };
+    emit(
+        format,
+        &ClearReport {
+            removed,
+            patch_file: patch_file.display().to_string(),
+        },
+    )
+}
+
+// ---- apply: what to patch ----------------------------------------------------
+
+/// Parsed `--pick` values.
+struct Picks {
+    /// Bare labels: each applies to the repositories it matches a checkout of.
+    global: Vec<String>,
+    /// `CRATE=LABEL`.
+    by_crate: BTreeMap<String, String>,
+    /// `REPO=LABEL`, keyed by the repository's name as given.
+    by_repo: Vec<(String, String)>,
+}
+
+impl Picks {
+    fn new(raw: &[String], deps: &[GitDep]) -> Result<Picks, Error> {
+        let mut picks = Picks {
+            global: Vec::new(),
+            by_crate: BTreeMap::new(),
+            by_repo: Vec::new(),
+        };
+        for p in raw {
+            let Some((key, label)) = p.split_once('=') else {
+                picks.global.push(p.clone());
+                continue;
+            };
+            if deps.iter().any(|d| d.name == key) {
+                picks.by_crate.insert(key.to_string(), label.to_string());
+            } else if deps.iter().any(|d| names_repo(&d.url, key)) {
+                picks.by_repo.push((key.to_string(), label.to_string()));
+            } else {
+                return Err(Error::UnknownSelection {
+                    name: key.to_string(),
+                });
+            }
+        }
+        Ok(picks)
+    }
+
+    fn for_repo(&self, url: &str) -> Option<&str> {
+        self.by_repo
+            .iter()
+            .find(|(key, _)| names_repo(url, key))
+            .map(|(_, label)| label.as_str())
+    }
+}
+
+/// One repository's git packages, as the project spells its URL.
+struct Repo {
+    url: String,
+    deps: Vec<GitDep>,
+}
+
+/// What became of a repository's checkouts.
+enum Choice {
+    NoCheckout,
+    Chosen(Checkout),
+    Ambiguous(Vec<Checkout>),
+}
+
+#[derive(Serialize, Clone)]
+struct PatchedRow {
+    name: String,
+    url: String,
+    label: String,
+    path: String,
+}
+
+#[derive(Serialize, Clone)]
+struct KeptRow {
+    name: String,
+    url: String,
+    /// `no-checkout`, `not-in-checkout` (named), or `not-selected`.
+    reason: &'static str,
+    #[serde(skip)]
+    label: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ApplyReport {
+    dry_run: bool,
+    written: Option<String>,
+    patched: Vec<PatchedRow>,
+    kept: Vec<KeptRow>,
+    /// The patch file's text, or null when there is nothing to patch.
+    patch: Option<String>,
+    #[serde(skip)]
+    note: Option<&'static str>,
+}
+
+impl Render for ApplyReport {
+    fn json(&self) -> impl Serialize + '_ {
+        self
+    }
+
+    fn text(&self, out: &mut dyn Write) -> io::Result<()> {
+        if let Some(note) = self.note {
+            writeln!(out, "{note}")?;
+        }
+        for p in &self.patched {
+            writeln!(out, "patch  {} -> {} ({})", p.name, p.label, p.path)?;
+        }
+        for k in &self.kept {
+            match (k.reason, &k.label) {
+                ("not-in-checkout", Some(label)) => {
+                    writeln!(out, "keep   {} (not found in {label})", k.name)?
+                }
+                ("not-selected", _) => writeln!(out, "keep   {} (not selected)", k.name)?,
+                _ => writeln!(out, "keep   {} (no local checkout of {})", k.name, k.url)?,
+            }
+        }
+        match (&self.written, &self.patch) {
+            (Some(path), _) => writeln!(out, "wrote {path}")?,
+            (None, Some(patch)) => write!(out, "\n{patch}")?,
+            (None, None) => {}
+        }
+        Ok(())
+    }
+}
+
+fn run_apply(args: &ApplyArgs, format: Format) -> Result<(), Failure> {
+    let root = workspace_root()?;
+    let patch_file = root.join(".cargo").join(PATCH_FILE);
+    let deps = project_git_deps(&root, &patch_file)?;
+    let mut report = ApplyReport {
+        dry_run: args.dry_run,
+        written: None,
+        patched: Vec::new(),
+        kept: Vec::new(),
+        patch: None,
+        note: None,
+    };
+    if deps.is_empty() {
+        report.note = Some("no git dependencies: nothing to patch");
+        return emit(format, &report);
+    }
+
+    // Which packages the names select.
+    for name in &args.names {
+        if !deps
+            .iter()
+            .any(|d| d.name == *name || names_repo(&d.url, name))
+        {
+            return Err(Error::UnknownSelection { name: name.clone() }.into());
+        }
+    }
+    let selected = |d: &GitDep| {
+        args.names.is_empty()
+            || args
+                .names
+                .iter()
+                .any(|n| d.name == *n || names_repo(&d.url, n))
+    };
+    let picks = Picks::new(&args.pick, &deps)?;
+
+    let mut repos: BTreeMap<String, Repo> = BTreeMap::new();
+    for dep in &deps {
+        if !selected(dep) {
+            report.kept.push(kept(dep, "not-selected", None));
+            continue;
+        }
+        let key = canonical(&dep.url).unwrap_or_else(|| dep.url.clone());
+        repos
+            .entry(key)
+            .or_insert_with(|| Repo {
+                url: dep.url.clone(),
+                deps: Vec::new(),
+            })
+            .deps
+            .push(dep.clone());
+    }
+
+    let index = Index::new(scan(&search_paths(&args.search)?));
+    let mut used_global: BTreeSet<&str> = BTreeSet::new();
+    let mut choices: Vec<(&Repo, Choice)> = Vec::new();
+    for repo in repos.values() {
+        let candidates = index.lookup(&repo.url);
+        let choice = choose(repo, candidates, &picks, &mut used_global)?;
+        choices.push((repo, choice));
+    }
+    if let Some(unused) = picks
+        .global
+        .iter()
+        .find(|p| !used_global.contains(p.as_str()))
+    {
+        return Err(Error::UnknownPick {
+            pick: unused.clone(),
+            choices: String::new(),
+        }
+        .into());
+    }
+
+    // A repository still ambiguous for a package without its own pick.
+    let interactive = io::stdin().is_terminal();
+    let mut ambiguous = String::new();
+    for (repo, choice) in &mut choices {
+        let Choice::Ambiguous(list) = choice else {
+            continue;
+        };
+        let undecided: Vec<&str> = repo
+            .deps
+            .iter()
+            .filter(|d| !picks.by_crate.contains_key(&d.name))
+            .map(|d| d.name.as_str())
+            .collect();
+        if undecided.is_empty() {
+            continue;
+        }
+        if interactive {
+            *choice = Choice::Chosen(prompt_checkout(repo, list)?);
+        } else {
+            let labels: Vec<&str> = list.iter().map(|c| c.label.as_str()).collect();
+            ambiguous.push_str(&format!(
+                "\n  {} ({}; crates {}): {}",
+                repo_name(&repo.url).unwrap_or_else(|| repo.url.clone()),
+                repo.url,
+                undecided.join(", "),
+                labels.join(", ")
+            ));
+        }
+    }
+    if !ambiguous.is_empty() {
+        return Err(Error::AmbiguousCheckout { choices: ambiguous }.into());
+    }
+
+    let mut patches = Vec::new();
+    for (repo, choice) in &choices {
+        let candidates = index.lookup(&repo.url);
+        for dep in &repo.deps {
+            let checkout = match picks.by_crate.get(&dep.name) {
+                Some(pick) => match select(candidates, Some(pick)) {
+                    Selection::One(c) => Some(c.clone()),
+                    Selection::None => None,
+                    Selection::Ambiguous(_) | Selection::UnknownPick => {
+                        return Err(Error::UnknownPick {
+                            pick: format!("{}={pick}", dep.name),
+                            choices: labels_of(candidates),
+                        }
+                        .into());
+                    }
+                },
+                None => match choice {
+                    Choice::Chosen(c) => Some(c.clone()),
+                    Choice::NoCheckout | Choice::Ambiguous(_) => None,
+                },
+            };
+            let Some(checkout) = checkout else {
+                report.kept.push(kept(dep, "no-checkout", None));
+                continue;
+            };
+            match find_package(&checkout.path, &dep.name) {
+                Some(path) => {
+                    report.patched.push(PatchedRow {
+                        name: dep.name.clone(),
+                        url: dep.url.clone(),
+                        label: checkout.label.clone(),
+                        path: path.display().to_string(),
+                    });
+                    patches.push(Patch {
+                        url: dep.url.clone(),
+                        name: dep.name.clone(),
+                        path,
+                    });
+                }
+                None => report
+                    .kept
+                    .push(kept(dep, "not-in-checkout", Some(&checkout.label))),
+            }
+        }
+    }
+    report.kept.sort_by(|a, b| a.name.cmp(&b.name));
+    report.patched.sort_by(|a, b| a.name.cmp(&b.name));
+    if patches.is_empty() {
+        report.note = Some("nothing to patch");
+        return emit(format, &report);
+    }
+    let text = render_patch(&patches);
+    report.patch = Some(text.clone());
+    if args.dry_run {
+        return emit(format, &report);
+    }
+    if !args.yes {
+        if !interactive {
+            report.dry_run = true;
+            eprintln!(
+                "not a terminal: nothing written; rerun with --yes to write {}",
+                patch_file.display()
+            );
+            return emit(format, &report);
+        }
+        let go = dialoguer::Confirm::new()
+            .with_prompt(format!("Write {}?", patch_file.display()))
+            .default(true)
+            .interact()
+            .map_err(|e| io("asking", e))?;
+        if !go {
+            report.dry_run = true;
+            return emit(format, &report);
+        }
+    }
+    write(&root, &patch_file, &text, &patches)?;
+    report.written = Some(patch_file.display().to_string());
+    emit(format, &report)
+}
+
+fn kept(dep: &GitDep, reason: &'static str, label: Option<&str>) -> KeptRow {
+    KeptRow {
+        name: dep.name.clone(),
+        url: dep.url.clone(),
+        reason,
+        label: label.map(str::to_string),
+    }
+}
+
+fn labels_of(candidates: &[Checkout]) -> String {
+    let labels: Vec<&str> = candidates.iter().map(|c| c.label.as_str()).collect();
+    format!(" (checkouts: {})", labels.join(", "))
+}
+
+/// A repository's checkout: its `REPO=` pick, else the first bare pick that
+/// matches one of its checkouts, else the only one.
+fn choose<'p>(
+    repo: &Repo,
+    candidates: &[Checkout],
+    picks: &'p Picks,
+    used_global: &mut BTreeSet<&'p str>,
+) -> Result<Choice, Error> {
+    if candidates.is_empty() {
+        return Ok(Choice::NoCheckout);
+    }
+    let pick = match picks.for_repo(&repo.url) {
+        Some(own) => Some(own),
+        None => {
+            let matching = picks
+                .global
+                .iter()
+                .find(|p| candidates.iter().any(|c| select::picks(&c.label, p)));
+            if let Some(p) = matching {
+                used_global.insert(p.as_str());
+            }
+            matching.map(String::as_str)
+        }
+    };
+    Ok(match select(candidates, pick) {
+        Selection::None => Choice::NoCheckout,
+        Selection::One(c) => Choice::Chosen(c.clone()),
+        Selection::Ambiguous(list) => Choice::Ambiguous(list.into_iter().cloned().collect()),
+        Selection::UnknownPick => {
+            return Err(Error::UnknownPick {
+                pick: pick.unwrap_or_default().to_string(),
+                choices: labels_of(candidates),
+            });
+        }
+    })
+}
+
+fn prompt_checkout(repo: &Repo, list: &[Checkout]) -> Result<Checkout, Error> {
+    let items: Vec<String> = list
+        .iter()
+        .map(|c| format!("{}  ({})", c.label, c.path.display()))
+        .collect();
+    let name = repo_name(&repo.url).unwrap_or_else(|| repo.url.clone());
+    let i = dialoguer::Select::new()
+        .with_prompt(format!(
+            "Several checkouts of {name} ({}); patch with",
+            repo.url
+        ))
+        .items(&items)
+        .default(0)
+        .interact()
+        .map_err(|e| io("asking", e))?;
+    Ok(list[i].clone())
+}
+
+// ---- apply: writing ----------------------------------------------------------
+
+/// Write the patch file, the include and the gitignore entry, then confirm
+/// cargo resolves every patched package from its checkout. On failure the
+/// previous patch file is put back.
+fn write(root: &Path, patch_file: &Path, text: &str, patches: &[Patch]) -> Result<(), Error> {
+    let previous = fs::read_to_string(patch_file).ok();
+    fs::create_dir_all(patch_file.parent().unwrap_or(root))
+        .map_err(|e| io("creating .cargo", e))?;
+    fs::write(patch_file, text).map_err(|e| io("writing the patch file", e))?;
+    info!(message = logmsg::PATCH_WRITTEN, path = %patch_file.display());
+
+    let verified = ensure_include_and_ignore(root).and_then(|()| verify(patches));
+    if let Err(e) = verified {
+        let restored = match &previous {
+            Some(old) => fs::write(patch_file, old),
+            None => fs::remove_file(patch_file),
+        };
+        restored.map_err(|e| io("restoring the patch file", e))?;
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn ensure_include_and_ignore(root: &Path) -> Result<(), Error> {
+    let config = root.join(".cargo/config.toml");
+    let existing = fs::read_to_string(&config).ok();
+    let updated =
+        cargo_config::ensure_include(existing.as_deref()).map_err(|e| Error::BadCargoConfig {
+            detail: e.to_string(),
+        })?;
+    if let Some(text) = updated {
+        fs::write(&config, text).map_err(|e| io("writing .cargo/config.toml", e))?;
+    }
+    let ignore = root.join(".gitignore");
+    if let Some(text) = gitignore::ensure_ignored(fs::read_to_string(&ignore).ok().as_deref()) {
+        fs::write(&ignore, text).map_err(|e| io("writing .gitignore", e))?;
+    }
+    Ok(())
+}
+
+fn verify(patches: &[Patch]) -> Result<(), Error> {
+    let meta = metadata(&[]).map_err(|e| match e {
+        Error::CargoMetadataFailed { detail } => Error::PatchNotUsed { detail },
+        other => other,
+    })?;
+    let unused: Vec<&str> = meta
+        .stderr
+        .lines()
+        .filter(|l| l.contains(UNUSED_PATCH_WARNING))
+        .collect();
+    if !unused.is_empty() {
+        return Err(Error::PatchNotUsed {
+            detail: unused.join("\n"),
+        });
+    }
+    let json: serde_json::Value =
+        serde_json::from_str(&meta.json).map_err(|e| Error::BadMetadata {
+            detail: e.to_string(),
+        })?;
+    let packages = json["packages"].as_array().cloned().unwrap_or_default();
+    for p in patches {
+        let resolved = packages.iter().any(|pkg| {
+            pkg["name"] == p.name.as_str()
+                && pkg["source"].is_null()
+                && pkg["manifest_path"]
+                    .as_str()
+                    .and_then(|m| Path::new(m).parent())
+                    .is_some_and(|dir| same_dir(dir, &p.path))
+        });
+        if !resolved {
+            return Err(Error::PatchNotUsed {
+                detail: format!("{} at {}", p.name, p.path.display()),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
