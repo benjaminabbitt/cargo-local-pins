@@ -23,6 +23,7 @@ presentation = { git = "https://github.com/benjaminabbitt/rust-support", rev = "
 clap = { version = "4.6", features = ["derive"] }
 dialoguer = "0.12"
 nix = { version = "0.32", features = ["user"] }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

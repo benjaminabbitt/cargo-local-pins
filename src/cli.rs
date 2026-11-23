@@ -29,14 +29,14 @@ use serde::Serialize;
 use tracing::info;
 
 use crate::cargo_config::{self, PATCH_FILE};
-use crate::deps::{GitDep, declared_git_deps, locked_git_deps};
+use crate::deps::{GitDep, declared_git_deps, locked_git_deps, locked_git_versions};
 use crate::error::{Error, io};
 use crate::gitremote::{canonical, names_repo, repo_name};
 use crate::locate::find_package;
 use crate::render::{Patch, render as render_patch};
 use crate::scan::{Checkout, Index, scan};
 use crate::select::{self, Selection, select};
-use crate::{EN_US, LOADOUT, config, gitignore, logmsg};
+use crate::{EN_US, LOADOUT, config, errmsg, gitignore, logmsg};
 
 const PROGRAM: &str = "local-pins";
 const UNUSED_PATCH_WARNING: &str = "was not used in the crate graph";
@@ -105,7 +105,7 @@ struct ApplyArgs {
     names: Vec<String>,
     #[command(flatten)]
     search: SearchArgs,
-    /// Choose among checkouts: LABEL (any run of its path components), or REPO=LABEL / CRATE=LABEL (repeatable)
+    /// Choose among checkouts: LABEL (any run of its path components, else any part of it), or REPO=LABEL / CRATE=LABEL (repeatable)
     #[arg(long, value_name = "[KEY=]LABEL")]
     pick: Vec<String>,
     /// Write without asking
@@ -503,6 +503,16 @@ struct PatchedRow {
     url: String,
     label: String,
     path: String,
+    /// Set when the checkout's version is older than the pinned one.
+    behind_pin: Option<BehindPin>,
+}
+
+/// A patched package whose checkout is older than the version pinned in
+/// Cargo.lock before patching.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+struct BehindPin {
+    pinned: String,
+    checkout: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -538,6 +548,17 @@ impl Render for ApplyReport {
         }
         for p in &self.patched {
             writeln!(out, "patch  {} -> {} ({})", p.name, p.label, p.path)?;
+            if let Some(b) = &p.behind_pin {
+                writeln!(
+                    out,
+                    "warn   {} {} at {} {} {}",
+                    p.name,
+                    b.checkout,
+                    p.label,
+                    errmsg::BEHIND_PIN,
+                    b.pinned
+                )?;
+            }
         }
         for k in &self.kept {
             match (k.reason, &k.label) {
@@ -701,6 +722,7 @@ fn run_apply(args: &ApplyArgs, format: Format) -> Result<(), Failure> {
                         url: dep.url.clone(),
                         label: checkout.label.clone(),
                         path: path.display().to_string(),
+                        behind_pin: None,
                     });
                     patches.push(Patch {
                         url: dep.url.clone(),
@@ -744,7 +766,10 @@ fn run_apply(args: &ApplyArgs, format: Format) -> Result<(), Failure> {
             return emit(format, &report);
         }
     }
-    write(&root, &patch_file, &text, &patches)?;
+    let behind = write(&root, &patch_file, &text, &patches)?;
+    for row in &mut report.patched {
+        row.behind_pin = behind.get(&row.name).cloned();
+    }
     report.written = Some(patch_file.display().to_string());
     emit(format, &report)
 }
@@ -780,7 +805,7 @@ fn choose<'p>(
             let matching = picks
                 .global
                 .iter()
-                .find(|p| candidates.iter().any(|c| select::picks(&c.label, p)));
+                .find(|p| !select::matching(candidates, p).is_empty());
             if let Some(p) = matching {
                 used_global.insert(p.as_str());
             }
@@ -822,22 +847,38 @@ fn prompt_checkout(repo: &Repo, list: &[Checkout]) -> Result<Checkout, Error> {
 
 /// Write the patch file, the include and the gitignore entry, then confirm
 /// cargo resolves every patched package from its checkout. On failure the
-/// previous patch file and Cargo.lock are put back.
-fn write(root: &Path, patch_file: &Path, text: &str, patches: &[Patch]) -> Result<(), Error> {
+/// previous patch file and Cargo.lock are put back. Returns the patched
+/// packages whose checkout is behind the version pinned before patching.
+fn write(
+    root: &Path,
+    patch_file: &Path,
+    text: &str,
+    patches: &[Patch],
+) -> Result<BTreeMap<String, BehindPin>, Error> {
     let lock = root.join("Cargo.lock");
     let previous = fs::read(patch_file).ok();
     let previous_lock = fs::read(&lock).ok();
+    // The pins: the lock from before the first patch, else the current one.
+    let pinned = saved_lock_path(root)
+        .and_then(|saved| fs::read(saved).ok())
+        .or_else(|| previous_lock.clone())
+        .map(|bytes| locked_git_versions(&String::from_utf8_lossy(&bytes)))
+        .unwrap_or_default();
     fs::create_dir_all(patch_file.parent().unwrap_or(root))
         .map_err(|e| io("creating .cargo", e))?;
     fs::write(patch_file, text).map_err(|e| io("writing the patch file", e))?;
     info!(message = logmsg::PATCH_WRITTEN, path = %patch_file.display());
 
     let verified = ensure_include_and_ignore(root).and_then(|()| verify(patches));
-    if let Err(e) = verified {
-        restore(patch_file, previous.as_deref()).map_err(|e| io("restoring the patch file", e))?;
-        restore(&lock, previous_lock.as_deref()).map_err(|e| io("restoring Cargo.lock", e))?;
-        return Err(e);
-    }
+    let resolved = match verified {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            restore(patch_file, previous.as_deref())
+                .map_err(|e| io("restoring the patch file", e))?;
+            restore(&lock, previous_lock.as_deref()).map_err(|e| io("restoring Cargo.lock", e))?;
+            return Err(e);
+        }
+    };
     // The first patch: keep the lock from before it, for `clear`.
     if let (None, Some(bytes), Some(saved)) = (&previous, &previous_lock, saved_lock_path(root))
         && !saved.exists()
@@ -846,7 +887,33 @@ fn write(root: &Path, patch_file: &Path, text: &str, patches: &[Patch]) -> Resul
             .map_err(|e| io("saving Cargo.lock", e))?;
         fs::write(&saved, bytes).map_err(|e| io("saving Cargo.lock", e))?;
     }
-    Ok(())
+    Ok(behind_pin(&pinned, &resolved))
+}
+
+/// The packages of `resolved` (name to the checkout's version) older than
+/// their `pinned` version. A version either side that is not semver is not
+/// compared.
+fn behind_pin(
+    pinned: &BTreeMap<String, String>,
+    resolved: &BTreeMap<String, String>,
+) -> BTreeMap<String, BehindPin> {
+    resolved
+        .iter()
+        .filter_map(|(name, checkout)| {
+            let pin = pinned.get(name)?;
+            let older =
+                semver::Version::parse(checkout).ok()? < semver::Version::parse(pin).ok()?;
+            older.then(|| {
+                (
+                    name.clone(),
+                    BehindPin {
+                        pinned: pin.clone(),
+                        checkout: checkout.clone(),
+                    },
+                )
+            })
+        })
+        .collect()
 }
 
 /// Put `path` back as it was: its old bytes, or absent.
@@ -879,8 +946,8 @@ fn ensure_include_and_ignore(root: &Path) -> Result<(), Error> {
 /// leaves unused because Cargo.lock still names the pinned version (the
 /// checkout's version has moved) gets one `cargo update -p` for its
 /// packages, so the lock follows the patch; one still unused after that
-/// cannot be used and fails.
-fn verify(patches: &[Patch]) -> Result<(), Error> {
+/// cannot be used and fails. Returns each patched package's resolved version.
+fn verify(patches: &[Patch]) -> Result<BTreeMap<String, String>, Error> {
     let as_unused = |e| match e {
         Error::CargoMetadataFailed { detail } => Error::PatchNotUsed { detail },
         other => other,
@@ -906,8 +973,9 @@ fn verify(patches: &[Patch]) -> Result<(), Error> {
             detail: e.to_string(),
         })?;
     let packages = json["packages"].as_array().cloned().unwrap_or_default();
+    let mut versions = BTreeMap::new();
     for p in patches {
-        let resolved = packages.iter().any(|pkg| {
+        let resolved = packages.iter().find(|pkg| {
             pkg["name"] == p.name.as_str()
                 && pkg["source"].is_null()
                 && pkg["manifest_path"]
@@ -915,13 +983,16 @@ fn verify(patches: &[Patch]) -> Result<(), Error> {
                     .and_then(|m| Path::new(m).parent())
                     .is_some_and(|dir| same_dir(dir, &p.path))
         });
-        if !resolved {
+        let Some(pkg) = resolved else {
             return Err(Error::PatchNotUsed {
                 detail: format!("{} at {}", p.name, p.path.display()),
             });
+        };
+        if let Some(v) = pkg["version"].as_str() {
+            versions.insert(p.name.clone(), v.to_string());
         }
     }
-    Ok(())
+    Ok(versions)
 }
 
 /// The package names cargo's "patch `NAME vX (PATH)` was not used" warnings
@@ -948,4 +1019,42 @@ fn update(names: &[String]) -> Result<(), Error> {
 
 fn same_dir(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BehindPin, behind_pin};
+    use std::collections::BTreeMap;
+
+    fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn test_behind_pin_names_only_older_checkouts() {
+        let pinned = map(&[("old", "0.1.2"), ("same", "1.0.0"), ("new", "0.1.0")]);
+        let resolved = map(&[("old", "0.1.1"), ("same", "1.0.0"), ("new", "0.2.0")]);
+
+        let got = behind_pin(&pinned, &resolved);
+
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            got["old"],
+            BehindPin {
+                pinned: "0.1.2".into(),
+                checkout: "0.1.1".into()
+            }
+        );
+    }
+
+    #[test]
+    fn test_behind_pin_skips_unpinned_and_non_semver() {
+        let pinned = map(&[("odd", "x.y")]);
+        let resolved = map(&[("odd", "0.1.0"), ("local-only", "0.0.1")]);
+
+        assert!(behind_pin(&pinned, &resolved).is_empty());
+    }
 }

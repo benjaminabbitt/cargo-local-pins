@@ -39,7 +39,8 @@ run:
           its URL's last segment, e.g. `rust-support`); with no names, every
           git dependency that has a local checkout.
         - Several checkouts of one repo: choose with `--pick <label>` (any
-          run of the checkout's path components, e.g. `--pick main`), or
+          run of the checkout's path components, e.g. `--pick main`, else
+          any part of its label, e.g. `--pick extract-substrate`), or
           `--pick <repo-or-crate>=<label>`. Without a terminal it refuses
           (exit 48) and lists the choices.
         - `--dry-run` shows the plan; off a terminal it writes only with

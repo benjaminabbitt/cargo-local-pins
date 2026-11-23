@@ -1,7 +1,7 @@
 //! The git-sourced packages in a project's resolved dependency graph, read
 //! from `cargo metadata --format-version 1` output.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 
@@ -80,6 +80,30 @@ pub fn locked_git_deps(lock: &str) -> Result<Vec<GitDep>, DepsError> {
         .filter_map(|p| git_dep(p.get("name")?.as_str()?, p.get("source")?.as_str()?))
         .collect();
     Ok(deps.into_iter().collect())
+}
+
+/// The locked version of each git-sourced package in a `Cargo.lock`, by
+/// name. A lock that does not parse has none.
+pub fn locked_git_versions(lock: &str) -> BTreeMap<String, String> {
+    let Ok(doc) = lock.parse::<toml_edit::DocumentMut>() else {
+        return BTreeMap::new();
+    };
+    doc.get("package")
+        .and_then(|p| p.as_array_of_tables())
+        .into_iter()
+        .flatten()
+        .filter(|p| {
+            p.get("source")
+                .and_then(|s| s.as_str())
+                .is_some_and(|s| s.starts_with("git+"))
+        })
+        .filter_map(|p| {
+            Some((
+                p.get("name")?.as_str()?.to_string(),
+                p.get("version")?.as_str()?.to_string(),
+            ))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -245,5 +269,23 @@ mod tests {
     #[test]
     fn test_git_deps_malformed_json_is_an_error() {
         assert!(matches!(git_deps("{"), Err(DepsError::BadMetadata(_))));
+    }
+
+    #[test]
+    fn test_locked_git_versions_names_only_git_sources() {
+        let lock = "version = 4\n\n\
+            [[package]]\nname = \"a\"\nversion = \"0.1.2\"\nsource = \"git+https://h/r?rev=1#1\"\n\n\
+            [[package]]\nname = \"b\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n\
+            [[package]]\nname = \"c\"\nversion = \"0.3.0\"\n";
+
+        let got = locked_git_versions(lock);
+
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got["a"], "0.1.2");
+    }
+
+    #[test]
+    fn test_locked_git_versions_of_an_unparsable_lock_is_empty() {
+        assert!(locked_git_versions("[[package").is_empty());
     }
 }

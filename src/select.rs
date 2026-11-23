@@ -2,7 +2,9 @@
 //!
 //! A `--pick` value names a checkout by its label, or by any contiguous run
 //! of whole label components (`r-wt` picks `work/r-wt`, `work` picks
-//! `work/r`). It must select exactly one candidate.
+//! `work/r`). When no candidate matches whole components, any substring of a
+//! label does (`extract-substrate` picks `w/rust-support--extract-substrate`).
+//! It must select exactly one candidate.
 
 use crate::scan::Checkout;
 
@@ -24,16 +26,29 @@ pub fn select<'a>(candidates: &'a [Checkout], pick: Option<&str>) -> Selection<'
     }
     let matched: Vec<&Checkout> = match pick {
         None => candidates.iter().collect(),
-        Some(pick) => candidates
-            .iter()
-            .filter(|c| picks(&c.label, pick))
-            .collect(),
+        Some(pick) => matching(candidates, pick),
     };
     match matched.as_slice() {
         [] => Selection::UnknownPick,
         [one] => Selection::One(one),
         _ => Selection::Ambiguous(matched),
     }
+}
+
+/// The candidates `pick` names: those it matches by whole components, or,
+/// when there are none, those whose label contains it.
+pub fn matching<'a>(candidates: &'a [Checkout], pick: &str) -> Vec<&'a Checkout> {
+    let whole: Vec<&Checkout> = candidates
+        .iter()
+        .filter(|c| picks(&c.label, pick))
+        .collect();
+    if !whole.is_empty() || pick.is_empty() {
+        return whole;
+    }
+    candidates
+        .iter()
+        .filter(|c| c.label.contains(pick))
+        .collect()
 }
 
 /// Whether `pick` is a contiguous run of `label`'s whole components.
@@ -102,17 +117,20 @@ mod tests {
 
     #[test]
     fn test_select_pick_falls_back_to_a_substring_of_the_label() {
-        let c = [co("w/rust-support"), co("w/rust-support--extract-substrate")];
+        let c = [
+            co("w/rust-support"),
+            co("w/rust-support--extract-substrate"),
+        ];
 
-        assert_eq!(
-            select(&c, Some("extract-substrate")),
-            Selection::One(&c[1])
-        );
+        assert_eq!(select(&c, Some("extract-substrate")), Selection::One(&c[1]));
     }
 
     #[test]
     fn test_select_whole_component_match_beats_a_substring_match() {
-        let c = [co("w/rust-support"), co("w/rust-support--extract-substrate")];
+        let c = [
+            co("w/rust-support"),
+            co("w/rust-support--extract-substrate"),
+        ];
 
         assert_eq!(select(&c, Some("rust-support")), Selection::One(&c[0]));
     }
