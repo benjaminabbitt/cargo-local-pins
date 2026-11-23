@@ -62,7 +62,8 @@ pub fn scan(roots: &[PathBuf]) -> Vec<Checkout> {
 }
 
 /// Checkout directories under `root` (itself included), walking each of its
-/// top-level subdirectories on its own thread.
+/// top-level entries on its own thread (the walk itself drops files and
+/// skipped directories).
 fn find_checkouts(root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     if is_checkout(root) {
@@ -74,7 +75,6 @@ fn find_checkouts(root: &Path) -> Vec<PathBuf> {
         .follow_links(false)
         .into_iter()
         .flatten()
-        .filter(|e| e.file_type().is_dir() && !skipped(e))
         .map(DirEntry::into_path)
         .collect();
     let per_subdir = parallel_map(&subdirs, |dir| {
