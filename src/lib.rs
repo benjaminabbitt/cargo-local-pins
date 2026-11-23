@@ -15,3 +15,8 @@ pub mod logmsg;
 pub mod render;
 pub mod scan;
 pub mod select;
+
+/// The loadout document `loadout --format yaml` prints: what local-pins
+/// contributes to an agent session (a `run:` fragment) and to setup
+/// (`init: tooling`).
+pub const LOADOUT: &str = "";

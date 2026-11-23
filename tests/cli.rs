@@ -48,7 +48,7 @@ impl Fixture {
     /// config and cargo home.
     fn cmd_in(&self, dir: &Path) -> Command {
         let mut cmd = Command::cargo_bin("cargo-local-pins").unwrap();
-        cmd.arg("local-pins")
+        cmd.args(["local-pins", "--format", "text"])
             .current_dir(dir)
             .env("XDG_CONFIG_HOME", self.tmp.path().join("xdg"))
             .env("CARGO_HOME", self.tmp.path().join("cargo-home"))

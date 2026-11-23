@@ -45,6 +45,23 @@ pub fn git_deps(metadata_json: &str) -> Result<Vec<GitDep>, DepsError> {
     Ok(deps.into_iter().collect())
 }
 
+/// The git packages a project's manifests declare, from `cargo metadata
+/// --no-deps --format-version 1` (which resolves nothing, so a pin that
+/// exists only locally is no obstacle): every workspace member's
+/// dependencies whose `source` is git, by package name, deduped and sorted.
+pub fn declared_git_deps(no_deps_metadata_json: &str) -> Result<Vec<GitDep>, DepsError> {
+    let _ = no_deps_metadata_json;
+    todo!()
+}
+
+/// The git packages a `Cargo.lock` holds, direct and transitive: each
+/// `[[package]]` whose `source` is git, deduped and sorted. Text that does
+/// not parse as a lock is an error.
+pub fn locked_git_deps(lock: &str) -> Result<Vec<GitDep>, DepsError> {
+    let _ = lock;
+    todo!()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,6 +145,81 @@ mod tests {
         ]);
 
         assert_eq!(git_deps(&json).unwrap().len(), 1);
+    }
+
+    fn no_deps(deps: &[(&str, Option<&str>)]) -> String {
+        let deps: Vec<_> = deps
+            .iter()
+            .map(|(name, src)| serde_json::json!({ "name": name, "source": src, "rename": null }))
+            .collect();
+        serde_json::json!({ "packages": [{ "name": "member", "source": null, "dependencies": deps }] })
+            .to_string()
+    }
+
+    #[test]
+    fn test_declared_git_deps_reads_members_dependencies() {
+        let json = no_deps(&[
+            ("foo", Some("git+https://github.com/o/foo?rev=abc")),
+            (
+                "serde",
+                Some("registry+https://github.com/rust-lang/crates.io-index"),
+            ),
+            ("local", None),
+        ]);
+
+        assert_eq!(
+            declared_git_deps(&json).unwrap(),
+            vec![dep("foo", "https://github.com/o/foo")]
+        );
+    }
+
+    #[test]
+    fn test_declared_git_deps_across_members_dedupes() {
+        let d =
+            serde_json::json!({ "name": "foo", "source": "git+https://github.com/o/foo?rev=1" });
+        let json = serde_json::json!({ "packages": [
+            { "name": "a", "source": null, "dependencies": [d.clone()] },
+            { "name": "b", "source": null, "dependencies": [d] },
+        ] })
+        .to_string();
+
+        assert_eq!(declared_git_deps(&json).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_declared_git_deps_malformed_json_is_an_error() {
+        assert!(matches!(
+            declared_git_deps("["),
+            Err(DepsError::BadMetadata(_))
+        ));
+    }
+
+    #[test]
+    fn test_locked_git_deps_reads_git_packages_transitive_included() {
+        let lock = "version = 4\n\n\
+            [[package]]\nname = \"consumer\"\nversion = \"0.1.0\"\n\n\
+            [[package]]\nname = \"foo\"\nversion = \"0.1.0\"\n\
+            source = \"git+https://github.com/o/foo?rev=abc#abc123\"\n\n\
+            [[package]]\nname = \"bar\"\nversion = \"0.1.0\"\n\
+            source = \"git+https://github.com/o/bar#def456\"\n\n\
+            [[package]]\nname = \"serde\"\nversion = \"1.0.0\"\n\
+            source = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+
+        assert_eq!(
+            locked_git_deps(lock).unwrap(),
+            vec![
+                dep("bar", "https://github.com/o/bar"),
+                dep("foo", "https://github.com/o/foo")
+            ]
+        );
+    }
+
+    #[test]
+    fn test_locked_git_deps_bad_lock_is_an_error() {
+        assert!(matches!(
+            locked_git_deps("[[package]\n"),
+            Err(DepsError::BadMetadata(_))
+        ));
     }
 
     #[test]

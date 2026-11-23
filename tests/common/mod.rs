@@ -127,3 +127,12 @@ pub fn consumer_of(dir: &Path, deps: &[(&str, &str, &str)]) -> PathBuf {
     repo(dir, &[]);
     dir.to_path_buf()
 }
+
+/// Commit a change in `dir` (a clone) that its upstream does not have;
+/// returns the new head rev.
+pub fn local_commit(dir: &Path) -> String {
+    fs::write(dir.join("LOCAL"), "unpushed\n").unwrap();
+    git(dir, &["add", "LOCAL"]);
+    git(dir, &["commit", "-q", "-m", "unpushed"]);
+    git(dir, &["rev-parse", "HEAD"])
+}

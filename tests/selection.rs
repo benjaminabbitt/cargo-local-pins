@@ -47,7 +47,7 @@ impl Fx {
         let search = self.tmp.path().join("search");
         Command::cargo_bin("cargo-local-pins")
             .unwrap()
-            .arg("local-pins")
+            .args(["local-pins", "--format", "text"])
             .args(["--search-path", search.to_str().unwrap(), "--yes"])
             .args(args)
             .current_dir(&self.consumer)
