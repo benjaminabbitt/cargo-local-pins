@@ -4,6 +4,7 @@ mod common;
 
 use assert_cmd::Command;
 use common::{clone, consumer, git, upstream};
+use predicates::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -224,4 +225,19 @@ fn test_failed_first_apply_leaves_nothing_for_clear_to_restore() {
     f.bare(&["clear"]).success();
 
     assert_eq!(f.lock(), changed, "no saved lock from a failed apply");
+}
+
+// Found dogfooding: `--pick extract-substrate` matched no checkout, and the
+// error named none of the checkouts it could have picked.
+#[test]
+fn test_unknown_bare_pick_lists_the_checkouts_to_choose_from() {
+    let f = Fx::new();
+    let url = format!("file://{}", f.tmp.path().join("upstream").display());
+    clone(&url, &f.tmp.path().join("search/wt/dep"));
+
+    f.run(&["--yes", "--pick", "nope"]).failure().stderr(
+        predicates::str::contains("nope")
+            .and(predicates::str::contains("dev/dep"))
+            .and(predicates::str::contains("wt/dep")),
+    );
 }

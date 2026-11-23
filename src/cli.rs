@@ -622,9 +622,16 @@ fn run_apply(args: &ApplyArgs, format: Format) -> Result<(), Failure> {
         .iter()
         .find(|p| !used_global.contains(p.as_str()))
     {
+        let mut labels: Vec<&str> = repos
+            .values()
+            .flat_map(|repo| index.lookup(&repo.url))
+            .map(|c| c.label.as_str())
+            .collect();
+        labels.sort_unstable();
+        labels.dedup();
         return Err(Error::UnknownPick {
             pick: unused.clone(),
-            choices: String::new(),
+            choices: format!(" (checkouts: {})", labels.join(", ")),
         }
         .into());
     }
