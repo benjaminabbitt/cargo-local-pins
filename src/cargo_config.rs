@@ -49,7 +49,6 @@ pub fn ensure_include(existing: Option<&str>) -> Result<Option<String>, CargoCon
     includes.push(ours);
     includes.fmt();
     doc.insert("include", toml_edit::value(includes));
-    doc.sort_values_by(|a, _, b, _| (a.get() != "include").cmp(&(b.get() != "include")));
     Ok(Some(doc.to_string()))
 }
 

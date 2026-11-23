@@ -29,21 +29,14 @@ pub fn render(patches: &[Patch]) -> String {
         out.push_str(&format!("\n[patch.{}]\n", quote(url)));
         for p in group {
             let path = quote(&p.path.to_string_lossy());
-            out.push_str(&format!("{} = {{ path = {path} }}\n", key(&p.name)));
+            out.push_str(&format!("{} = {{ path = {path} }}\n", p.name));
         }
     }
     out
 }
 
-fn key(name: &str) -> String {
-    let bare = !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if bare { name.to_string() } else { quote(name) }
-}
-
-/// A TOML basic string.
+/// A TOML basic string. (Package names need no quoting: Cargo restricts
+/// them to alphanumerics, `-` and `_`.)
 fn quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -99,6 +92,16 @@ mod tests {
                  [patch.\"https://github.com/o/z\"]\nz = {{ path = \"/w/z\" }}\n"
             )
         );
+    }
+
+    #[test]
+    fn test_render_escapes_control_characters() {
+        let out = render(&[p("https://github.com/o/foo", "foo", "/w/a\tb")]);
+
+        assert!(out.contains("path = \"/w/a\\u0009b\""), "{out}");
+        let doc: toml_edit::DocumentMut = out.parse().unwrap();
+        let path = doc["patch"]["https://github.com/o/foo"]["foo"]["path"].as_str();
+        assert_eq!(path, Some("/w/a\tb"));
     }
 
     #[test]

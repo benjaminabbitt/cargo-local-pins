@@ -20,7 +20,7 @@ pub fn find_package(checkout: &Path, name: &str) -> Option<PathBuf> {
                 || !(skipped(e) || (e.file_type().is_dir() && e.path().join(".git").exists()))
         })
         .flatten()
-        .filter(|e| e.file_type().is_file() && e.file_name() == "Cargo.toml")
+        .filter(|e| e.file_name() == "Cargo.toml")
         .find(|e| package_name(e.path()).as_deref() == Some(name))
         .and_then(|e| e.path().parent().map(Path::to_path_buf))
 }

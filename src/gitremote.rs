@@ -28,10 +28,14 @@ pub fn canonical(url: &str) -> Option<String> {
         let (authority, path) = rest.split_once('/')?;
         let hostport = authority.rsplit('@').next().unwrap_or_default();
         let (host, port) = match hostport.rsplit_once(':') {
-            Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => (h, Some(p)),
-            _ => (hostport, None),
+            Some((h, p)) => (h, Some(p)),
+            None => (hostport, None),
         };
-        (host, port.filter(|p| *p != default_port), path)
+        (
+            host,
+            port.filter(|p| !p.is_empty() && *p != default_port),
+            path,
+        )
     } else {
         // scp-like: [user@]host:path
         let (left, path) = url.split_once(':')?;
@@ -125,6 +129,13 @@ mod tests {
     }
 
     #[test]
+    fn test_canonical_git_protocol_and_empty_port() {
+        assert_eq!(key("git://github.com/o/r.git"), "github.com/o/r");
+        assert_eq!(key("git://host.example:9418/o/r"), "host.example/o/r");
+        assert_eq!(key("ssh://git@host.example:/o/r"), "host.example/o/r");
+    }
+
+    #[test]
     fn test_canonical_file_url_keys_by_path() {
         assert_eq!(key("file:///srv/git/r.git"), "file/srv/git/r");
     }
@@ -142,6 +153,12 @@ mod tests {
     fn test_canonical_rejects_non_urls() {
         assert_eq!(canonical(""), None);
         assert_eq!(canonical("not a url"), None);
+        assert_eq!(canonical("https://github.com/"), None);
+        assert_eq!(canonical("https://github.com"), None);
+        assert_eq!(canonical("git@:o/r"), None);
+        assert_eq!(canonical("dir/sub:o/r"), None);
+        assert_eq!(canonical("host://o/r"), None);
+        assert_eq!(canonical("file://relative/r"), None);
         assert_eq!(
             canonical("registry+https://github.com/rust-lang/crates.io-index"),
             None

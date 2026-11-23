@@ -123,6 +123,16 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_tilde_user_is_not_expanded() {
+        assert_eq!(
+            parse(Some("search_paths = [\"~bob/w\"]\n"), &home())
+                .unwrap()
+                .search_paths,
+            vec![PathBuf::from("/home/u/~bob/w")]
+        );
+    }
+
+    #[test]
     fn test_parse_empty_search_paths_means_none() {
         assert!(
             parse(Some("search_paths = []\n"), &home())
