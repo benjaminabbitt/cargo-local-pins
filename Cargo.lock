@@ -401,6 +401,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "shell-words",
  "tempfile",
  "thiserror 2.0.21",
  "toml_edit",

@@ -45,6 +45,11 @@ pub enum Error {
     PatchNotUsed {
         detail: String,
     },
+    /// A Cargo.lock to be committed or pushed resolves git dependencies
+    /// from a path; `detail` names the lock, where, and the packages.
+    PatchedLock {
+        detail: String,
+    },
     Io {
         what: String,
         detail: String,
@@ -71,6 +76,7 @@ impl Diagnostic for Error {
             Error::UnknownPick { .. } => code!("unknown-pick"),
             Error::UnknownSelection { .. } => code!("unknown-selection"),
             Error::PatchNotUsed { .. } => code!("patch-not-used"),
+            Error::PatchedLock { .. } => code!("patched-lock"),
             Error::Io { .. } => code!("io-failed"),
         }
     }
@@ -83,6 +89,7 @@ impl Diagnostic for Error {
             | Error::BadConfig { detail }
             | Error::BadCargoConfig { detail }
             | Error::PatchNotUsed { detail } => vec![("ext_err_txt", detail.as_str().into())],
+            Error::PatchedLock { detail } => vec![("locks", detail.as_str().into())],
             Error::AmbiguousCheckout { choices } => vec![("choices", choices.as_str().into())],
             Error::UnknownPick { pick, choices } => vec![
                 ("pick", pick.as_str().into()),
@@ -107,7 +114,8 @@ impl ExitClass for Error {
             | Error::BadCargoConfig { .. }
             | Error::AmbiguousCheckout { .. }
             | Error::UnknownPick { .. }
-            | Error::UnknownSelection { .. } => Exit::REFUSED,
+            | Error::UnknownSelection { .. }
+            | Error::PatchedLock { .. } => Exit::REFUSED,
             Error::CargoMetadataFailed { .. }
             | Error::BadMetadata { .. }
             | Error::PatchNotUsed { .. }
@@ -141,6 +149,7 @@ pub fn diagnostic_samples() -> Vec<Error> {
         },
         Error::UnknownSelection { name: d() },
         Error::PatchNotUsed { detail: d() },
+        Error::PatchedLock { detail: d() },
         Error::Io {
             what: d(),
             detail: d(),
@@ -210,6 +219,10 @@ mod tests {
             (
                 Error::PatchNotUsed { detail: "d".into() },
                 errmsg::PATCH_NOT_USED,
+            ),
+            (
+                Error::PatchedLock { detail: "d".into() },
+                errmsg::PATCHED_LOCK,
             ),
         ];
         for (e, text) in pairs {

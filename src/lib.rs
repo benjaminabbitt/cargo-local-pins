@@ -14,6 +14,7 @@ pub mod errmsg;
 pub mod error;
 pub mod gitignore;
 pub mod gitremote;
+pub mod guard;
 pub mod locate;
 pub mod logmsg;
 pub mod render;

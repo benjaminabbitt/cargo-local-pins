@@ -7,6 +7,8 @@
 //! cargo local-pins [NAME]... [--search-path DIR]... [--pick [KEY=]LABEL]... [--yes] [--dry-run]
 //! cargo local-pins scan [--search-path DIR]...
 //! cargo local-pins clear
+//! cargo local-pins check
+//! cargo local-pins hook pre-tool
 //! cargo local-pins version
 //! cargo local-pins loadout
 //! ```
@@ -32,6 +34,7 @@ use crate::cargo_config::{self, PATCH_FILE};
 use crate::deps::{GitDep, declared_git_deps, locked_git_deps, locked_git_versions};
 use crate::error::{Error, io};
 use crate::gitremote::{canonical, names_repo, repo_name};
+use crate::guard::{self, Place};
 use crate::locate::find_package;
 use crate::render::{Patch, render as render_patch};
 use crate::scan::{Checkout, Index, scan};
@@ -83,12 +86,26 @@ enum Cmd {
         #[command(flatten)]
         search: SearchArgs,
     },
-    /// Remove the generated patch file
+    /// Remove the generated patch file and restore Cargo.lock
     Clear,
+    /// Refuse a staged or committed Cargo.lock that a patch rewrote (exit 48)
+    Check,
+    /// Run as a hook: `pre-tool` reads a PreToolUse payload on stdin and
+    /// denies a `git commit` or `git push` that would take a patched lock
+    Hook {
+        #[command(subcommand)]
+        event: HookEvent,
+    },
     /// Print the name and version
     Version,
     /// Print what local-pins contributes to an agent session (yaml)
     Loadout,
+}
+
+#[derive(Subcommand)]
+enum HookEvent {
+    /// Before a shell command: deny one that commits or pushes a patched lock
+    PreTool,
 }
 
 #[derive(Args)]
@@ -199,7 +216,58 @@ fn run(cli: Cli, default_format: Format) -> Result<(), (Failure, Format)> {
         )),
         Some(Cmd::Scan { search }) => with_format(run_scan(&search, format)),
         Some(Cmd::Clear) => with_format(run_clear(format)),
+        Some(Cmd::Check) => with_format(run_check(format)),
+        Some(Cmd::Hook {
+            event: HookEvent::PreTool,
+        }) => {
+            run_pre_tool();
+            Ok(())
+        }
         None => with_format(run_apply(&cli.apply, format)),
+    }
+}
+
+// ---- check and the hook ------------------------------------------------------
+
+#[derive(Serialize)]
+struct CheckReport {
+    ok: bool,
+    checked: [&'static str; 2],
+}
+
+impl Render for CheckReport {
+    fn json(&self) -> impl Serialize + '_ {
+        self
+    }
+
+    fn text(&self, out: &mut dyn Write) -> io::Result<()> {
+        writeln!(out, "ok: no staged or committed Cargo.lock is patched")
+    }
+}
+
+fn run_check(format: Format) -> Result<(), Failure> {
+    let here = std::env::current_dir().map_err(|e| io("reading the current directory", e))?;
+    guard::check(&here, &[Place::Staged, Place::Head])?;
+    emit(
+        format,
+        &CheckReport {
+            ok: true,
+            checked: ["staged", "HEAD"],
+        },
+    )
+}
+
+/// The pre-tool hook: a denial on stdout, or nothing. It never fails.
+fn run_pre_tool() {
+    let mut payload = String::new();
+    if io::Read::read_to_string(&mut io::stdin(), &mut payload).is_err() {
+        return;
+    }
+    let Ok(catalog) = Catalog::en_us(&[EN_US]) else {
+        return;
+    };
+    if let Some(reason) = guard::pre_tool(&payload, |e| catalog.message(e)) {
+        println!("{}", guard::deny(&reason));
     }
 }
 
@@ -533,6 +601,9 @@ struct ApplyReport {
     kept: Vec<KeptRow>,
     /// The patch file's text, or null when there is nothing to patch.
     patch: Option<String>,
+    /// The config files apply edits (or, in a dry run, would): the
+    /// optional include in `.cargo/config.toml`, the `.gitignore` entry.
+    config_edits: Vec<&'static str>,
     #[serde(skip)]
     note: Option<&'static str>,
 }
@@ -569,6 +640,17 @@ impl Render for ApplyReport {
                 _ => writeln!(out, "keep   {} (no local checkout of {})", k.name, k.url)?,
             }
         }
+        for edit in &self.config_edits {
+            let what = match *edit {
+                CARGO_CONFIG => errmsg::INCLUDE_ADDED,
+                _ => errmsg::GITIGNORE_ADDED,
+            };
+            if self.written.is_some() {
+                writeln!(out, "note   {what}")?;
+            } else {
+                writeln!(out, "note   would have {what}")?;
+            }
+        }
         match (&self.written, &self.patch) {
             (Some(path), _) => writeln!(out, "wrote {path}")?,
             (None, Some(patch)) => write!(out, "\n{patch}")?,
@@ -588,6 +670,7 @@ fn run_apply(args: &ApplyArgs, format: Format) -> Result<(), Failure> {
         patched: Vec::new(),
         kept: Vec::new(),
         patch: None,
+        config_edits: Vec::new(),
         note: None,
     };
     if deps.is_empty() {
@@ -744,6 +827,10 @@ fn run_apply(args: &ApplyArgs, format: Format) -> Result<(), Failure> {
     }
     let text = render_patch(&patches);
     report.patch = Some(text.clone());
+    report.config_edits = config_edits(&root)?
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .collect();
     if args.dry_run {
         return emit(format, &report);
     }
@@ -925,19 +1012,32 @@ fn restore(path: &Path, old: Option<&[u8]>) -> std::io::Result<()> {
     }
 }
 
-fn ensure_include_and_ignore(root: &Path) -> Result<(), Error> {
-    let config = root.join(".cargo/config.toml");
+const CARGO_CONFIG: &str = ".cargo/config.toml";
+const GITIGNORE: &str = ".gitignore";
+
+/// The config files apply must change, each with its new text: the
+/// optional include in `.cargo/config.toml`, the `.gitignore` entry.
+fn config_edits(root: &Path) -> Result<Vec<(&'static str, PathBuf, String)>, Error> {
+    let mut edits = Vec::new();
+    let config = root.join(CARGO_CONFIG);
     let existing = fs::read_to_string(&config).ok();
     let updated =
         cargo_config::ensure_include(existing.as_deref()).map_err(|e| Error::BadCargoConfig {
             detail: e.to_string(),
         })?;
     if let Some(text) = updated {
-        fs::write(&config, text).map_err(|e| io("writing .cargo/config.toml", e))?;
+        edits.push((CARGO_CONFIG, config, text));
     }
-    let ignore = root.join(".gitignore");
+    let ignore = root.join(GITIGNORE);
     if let Some(text) = gitignore::ensure_ignored(fs::read_to_string(&ignore).ok().as_deref()) {
-        fs::write(&ignore, text).map_err(|e| io("writing .gitignore", e))?;
+        edits.push((GITIGNORE, ignore, text));
+    }
+    Ok(edits)
+}
+
+fn ensure_include_and_ignore(root: &Path) -> Result<(), Error> {
+    for (name, path, text) in config_edits(root)? {
+        fs::write(&path, text).map_err(|e| io(&format!("writing {name}"), e))?;
     }
     Ok(())
 }

@@ -11,4 +11,5 @@ ambiguous-checkout = more than one local checkout matches; choose one with --pic
 unknown-pick = --pick names no matching checkout: { $pick }{ $choices }
 unknown-selection = { $name } names no git dependency or repository of this project
 patch-not-used = cargo did not use a generated patch: { $ext_err_txt }
+patched-lock = Cargo.lock resolves git dependencies from a local path, not their pins ({ $locks }); run `cargo local-pins clear` and stage Cargo.lock again
 io-failed = { $what } failed: { $ext_err_txt }

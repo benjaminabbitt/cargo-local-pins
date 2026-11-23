@@ -19,6 +19,15 @@ run:
     of `[patch]` path entries, pulled in by an optional `include` in
     `.cargo/config.toml`. Nothing machine-local is ever committed.
 
+  hooks:
+    pre_tool:
+      # Deny a `git commit` / `git push` that would take a Cargo.lock a
+      # local-pins patch rewrote. It decodes the payload itself; deny is a
+      # JSON decision on stdout, allow is silence.
+      - command: ctxloom-companion-local-pins hook pre-tool
+        tool: shell
+        type: command
+
   fragments:
     local-pins:
       premise: You are about to build or test a Rust project against a local,
@@ -50,9 +59,15 @@ run:
         - Pin a PUSHED rev: Cargo fetches the pinned source even when it is
           patched, so a rev only a local checkout has never resolves. Push the
           dependency, then bump the pin in its own commit.
-        - Before committing: `cargo local-pins clear`. It removes the patch
-          file and puts Cargo.lock back as it was before the first patch, so
-          no path-resolved lock is committed.
+        - Apply says when it adds the optional include to
+          `.cargo/config.toml` and the entry to `.gitignore`; both are safe
+          to commit (the include tolerates the missing file).
+        - A patched Cargo.lock must not be committed. Commit code while
+          patched, but leave Cargo.lock unstaged; `cargo local-pins check`
+          refuses a staged or committed patched lock, and a pre-tool hook
+          denies a `git commit -a` or `git push` that would take one. To
+          finish: `cargo local-pins clear`, which removes the patch file and
+          puts Cargo.lock back as it was before the first patch.
 
 init:
   tooling: "local-pins: install `cargo-local-pins` and `ctxloom-companion-local-pins` with `just install` in a local-pins checkout (cargo install --path <checkout> --locked)."
