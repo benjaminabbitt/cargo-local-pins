@@ -772,9 +772,11 @@ fn prompt_checkout(repo: &Repo, list: &[Checkout]) -> Result<Checkout, Error> {
 
 /// Write the patch file, the include and the gitignore entry, then confirm
 /// cargo resolves every patched package from its checkout. On failure the
-/// previous patch file is put back.
+/// previous patch file and Cargo.lock are put back.
 fn write(root: &Path, patch_file: &Path, text: &str, patches: &[Patch]) -> Result<(), Error> {
-    let previous = fs::read_to_string(patch_file).ok();
+    let lock = root.join("Cargo.lock");
+    let previous = fs::read(patch_file).ok();
+    let previous_lock = fs::read(&lock).ok();
     fs::create_dir_all(patch_file.parent().unwrap_or(root))
         .map_err(|e| io("creating .cargo", e))?;
     fs::write(patch_file, text).map_err(|e| io("writing the patch file", e))?;
@@ -782,14 +784,20 @@ fn write(root: &Path, patch_file: &Path, text: &str, patches: &[Patch]) -> Resul
 
     let verified = ensure_include_and_ignore(root).and_then(|()| verify(patches));
     if let Err(e) = verified {
-        let restored = match &previous {
-            Some(old) => fs::write(patch_file, old),
-            None => fs::remove_file(patch_file),
-        };
-        restored.map_err(|e| io("restoring the patch file", e))?;
+        restore(patch_file, previous.as_deref()).map_err(|e| io("restoring the patch file", e))?;
+        restore(&lock, previous_lock.as_deref()).map_err(|e| io("restoring Cargo.lock", e))?;
         return Err(e);
     }
     Ok(())
+}
+
+/// Put `path` back as it was: its old bytes, or absent.
+fn restore(path: &Path, old: Option<&[u8]>) -> std::io::Result<()> {
+    match old {
+        Some(bytes) => fs::write(path, bytes),
+        None if path.exists() => fs::remove_file(path),
+        None => Ok(()),
+    }
 }
 
 fn ensure_include_and_ignore(root: &Path) -> Result<(), Error> {
@@ -809,19 +817,30 @@ fn ensure_include_and_ignore(root: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Confirm cargo resolves every patch from its checkout. A patch cargo
+/// leaves unused because Cargo.lock still names the pinned version (the
+/// checkout's version has moved) gets one `cargo update -p` for its
+/// packages, so the lock follows the patch; one still unused after that
+/// cannot be used and fails.
 fn verify(patches: &[Patch]) -> Result<(), Error> {
-    let meta = metadata(&[]).map_err(|e| match e {
+    let as_unused = |e| match e {
         Error::CargoMetadataFailed { detail } => Error::PatchNotUsed { detail },
         other => other,
-    })?;
-    let unused: Vec<&str> = meta
+    };
+    let mut meta = metadata(&[]).map_err(as_unused)?;
+    let unused = unused_patches(&meta.stderr);
+    if !unused.is_empty() {
+        update(&unused)?;
+        meta = metadata(&[]).map_err(as_unused)?;
+    }
+    let still: Vec<&str> = meta
         .stderr
         .lines()
         .filter(|l| l.contains(UNUSED_PATCH_WARNING))
         .collect();
-    if !unused.is_empty() {
+    if !still.is_empty() {
         return Err(Error::PatchNotUsed {
-            detail: unused.join("\n"),
+            detail: still.join("\n"),
         });
     }
     let json: serde_json::Value =
@@ -844,6 +863,28 @@ fn verify(patches: &[Patch]) -> Result<(), Error> {
             });
         }
     }
+    Ok(())
+}
+
+/// The package names cargo's "patch `NAME vX (PATH)` was not used" warnings
+/// name.
+fn unused_patches(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .filter(|l| l.contains(UNUSED_PATCH_WARNING))
+        .filter_map(|l| l.split('`').nth(1)?.split(' ').next().map(str::to_string))
+        .collect()
+}
+
+/// `cargo update -p NAME...`: re-resolve those packages under the patch.
+/// A refusal is left to the verification after it to report.
+fn update(names: &[String]) -> Result<(), Error> {
+    let mut cmd = cargo();
+    cmd.arg("update");
+    for name in names {
+        cmd.args(["-p", name]);
+    }
+    cmd.output().map_err(|e| io("running cargo update", e))?;
     Ok(())
 }
 

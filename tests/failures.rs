@@ -1,0 +1,147 @@
+//! Failures found running local-pins on real projects, each reproduced.
+
+mod common;
+
+use assert_cmd::Command;
+use common::{clone, consumer, git, upstream};
+use std::fs;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+
+struct Fx {
+    tmp: TempDir,
+    consumer: PathBuf,
+    checkout: PathBuf,
+}
+
+impl Fx {
+    /// upstream crate `dep` 0.1.0, one clone of it, and a consumer pinning
+    /// upstream's head with a resolved Cargo.lock.
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let (_, url, rev) = upstream(&tmp.path().join("upstream"), "dep");
+        let checkout = clone(&url, &tmp.path().join("search/dev/dep"));
+        let consumer = consumer(&tmp.path().join("consumer"), "dep", &url, &rev);
+        let f = Fx {
+            tmp,
+            consumer,
+            checkout,
+        };
+        f.cargo(&["generate-lockfile"]);
+        f
+    }
+
+    fn cargo(&self, args: &[&str]) -> std::process::Output {
+        let out = std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".into()))
+            .args(args)
+            .current_dir(&self.consumer)
+            .env("CARGO_HOME", self.tmp.path().join("cargo-home"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "cargo {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    fn run(&self, args: &[&str]) -> assert_cmd::assert::Assert {
+        let search = self.tmp.path().join("search");
+        Command::cargo_bin("cargo-local-pins")
+            .unwrap()
+            .args(["local-pins", "--format", "text"])
+            .args(args)
+            .args(["--search-path", search.to_str().unwrap()])
+            .current_dir(&self.consumer)
+            .env("XDG_CONFIG_HOME", self.tmp.path().join("xdg"))
+            .env("CARGO_HOME", self.tmp.path().join("cargo-home"))
+            .assert()
+    }
+
+    fn lock(&self) -> String {
+        fs::read_to_string(self.consumer.join("Cargo.lock")).unwrap()
+    }
+
+    /// Set the checkout's `dep` version and commit it there.
+    fn bump_checkout(&self, version: &str) {
+        set_version(&self.checkout.join("Cargo.toml"), version);
+        git(&self.checkout, &["commit", "-q", "-am", "bump"]);
+    }
+
+    /// The directory cargo now resolves `dep` from, None while from git.
+    fn dep_dir(&self) -> Option<PathBuf> {
+        let out = self.cargo(&["metadata", "--format-version", "1"]);
+        let meta: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let pkg = meta["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "dep")
+            .unwrap();
+        if pkg["source"].is_string() {
+            return None;
+        }
+        Some(
+            Path::new(pkg["manifest_path"].as_str().unwrap())
+                .parent()
+                .unwrap()
+                .to_path_buf(),
+        )
+    }
+}
+
+fn set_version(manifest: &Path, version: &str) {
+    let text = fs::read_to_string(manifest).unwrap();
+    let text = text.replacen(
+        "version = \"0.1.0\"",
+        &format!("version = \"{version}\""),
+        1,
+    );
+    fs::write(manifest, text).unwrap();
+}
+
+// Found on taskloom: a checkout cargo cannot use (behind the pin) was
+// refused and its patch file removed, but the verifying `cargo metadata`
+// had already written `[[patch.unused]]` into Cargo.lock, and it stayed.
+#[test]
+fn test_failed_apply_leaves_cargo_lock_as_it_was() {
+    let f = Fx::new();
+    let manifest = f.consumer.join("Cargo.toml");
+    let text = fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("rev =", "version = \"0.1\", rev =");
+    fs::write(&manifest, text).unwrap();
+    f.cargo(&["generate-lockfile"]);
+    f.bump_checkout("0.2.0");
+    let before = f.lock();
+
+    f.run(&["--yes"]).failure();
+
+    assert_eq!(f.lock(), before);
+    assert!(!f.consumer.join(".cargo/local-pins.toml").exists());
+}
+
+// The usual state while developing: the checkout has moved on past the
+// locked version (a patch-level bump). The patch must take, not be refused
+// as unused because the lock still names the old version.
+#[test]
+fn test_apply_checkout_ahead_of_the_locked_version_takes() {
+    let f = Fx::new();
+    f.bump_checkout("0.1.1");
+
+    f.run(&["--yes"]).success();
+
+    assert_eq!(f.dep_dir(), Some(f.checkout.clone()));
+}
+
+// Same, with a minor bump (a semver-incompatible version for 0.x).
+#[test]
+fn test_apply_checkout_a_minor_version_ahead_takes() {
+    let f = Fx::new();
+    f.bump_checkout("0.2.0");
+
+    f.run(&["--yes"]).success();
+
+    assert_eq!(f.dep_dir(), Some(f.checkout.clone()));
+}
