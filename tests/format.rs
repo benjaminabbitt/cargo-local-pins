@@ -7,7 +7,7 @@
 mod common;
 
 use assert_cmd::Command;
-use common::{clone, consumer, local_commit, upstream};
+use common::{clone, consumer, consumer_of, lib_crate, local_commit, upstream, upstream_ws};
 use predicates::prelude::*;
 use std::path::PathBuf;
 use tempfile::TempDir;
@@ -199,21 +199,49 @@ fn test_scan_json_is_an_array_of_checkouts() {
     assert!(v[0]["remotes"][0].as_str().unwrap().starts_with("file://"));
 }
 
-// ---- pins that exist only locally -------------------------------------------
+// ---- crates that exist only locally -----------------------------------------
 
 #[test]
-fn test_apply_works_when_the_pinned_rev_is_not_pushed() {
+fn test_apply_patches_a_crate_only_the_local_checkout_has() {
     let tmp = TempDir::new().unwrap();
-    let (_, url, _) = upstream(&tmp.path().join("upstream"), "dep");
-    let checkout = clone(&url, &tmp.path().join("search/dev/dep"));
-    // The consumer pins a commit only the local checkout has.
-    let rev = local_commit(&checkout);
-    let consumer = consumer(&tmp.path().join("consumer"), "dep", &url, &rev);
+    let (url, pushed) = upstream_ws(&tmp.path().join("upstream"), &["dep"]);
+    let checkout = clone(&url, &tmp.path().join("search/dev/up"));
+    // An unpushed commit adds crate `fresh`; the pinned (pushed) rev lacks it,
+    // so the project's graph does not resolve until it is patched.
+    lib_crate(&checkout.join("fresh"), "fresh");
+    let manifest = checkout.join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("\"dep\"]", "\"dep\", \"fresh\"]");
+    std::fs::write(&manifest, text).unwrap();
+    local_commit(&checkout);
+    let consumer = consumer_of(&tmp.path().join("consumer"), &[("fresh", &url, &pushed)]);
     let f = Fx { tmp, consumer };
 
     f.run(&["--yes"]).success();
 
-    assert!(f.consumer.join(".cargo/local-pins.toml").exists());
+    let out = std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".into()))
+        .args(["metadata", "--format-version", "1"])
+        .current_dir(&f.consumer)
+        .env("CARGO_HOME", f.tmp.path().join("cargo-home"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let meta = json(&out.stdout);
+    let fresh = meta["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "fresh")
+        .unwrap();
+    assert!(
+        fresh["source"].is_null(),
+        "fresh comes from the checkout: {fresh}"
+    );
 }
 
 // ---- the companion contract ----------------------------------------------------
