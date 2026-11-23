@@ -1,0 +1,17 @@
+//! local-pins: patch a project's pinned git dependencies with local checkouts.
+//!
+//! The patches live in a gitignored `.cargo/local-pins.toml`, pulled in by an
+//! optional `include` in the project's `.cargo/config.toml`, so the committed
+//! manifest and the committed config never carry a local path.
+
+pub mod cargo_config;
+pub mod config;
+pub mod deps;
+pub mod errmsg;
+pub mod gitignore;
+pub mod gitremote;
+pub mod locate;
+pub mod logmsg;
+pub mod render;
+pub mod scan;
+pub mod select;

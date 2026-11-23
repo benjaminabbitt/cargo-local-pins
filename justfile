@@ -1,0 +1,19 @@
+# local-pins task runner. Requires a Rust toolchain via rustup.
+TOP := `git rev-parse --show-toplevel`
+
+build:
+    cargo build --manifest-path {{TOP}}/Cargo.toml
+
+test +ARGS="":
+    cargo test --manifest-path {{TOP}}/Cargo.toml {{ARGS}}
+
+lint:
+    cargo clippy --manifest-path {{TOP}}/Cargo.toml --all-targets -- -D warnings
+
+fmt:
+    cargo fmt --manifest-path {{TOP}}/Cargo.toml
+
+fmt-check:
+    cargo fmt --manifest-path {{TOP}}/Cargo.toml -- --check
+
+check: fmt-check lint test
