@@ -395,6 +395,14 @@ mod tests {
     }
 
     #[test]
+    fn test_git_steps_reads_dash_c_first() {
+        assert_eq!(
+            steps("git -C a/b push"),
+            [("/w/a/b".into(), vec![Place::Head])]
+        );
+    }
+
+    #[test]
     fn test_git_steps_skips_a_part_that_does_not_split() {
         assert!(steps("git commit -m 'unterminated").is_empty());
         // Parts are split before quotes are read, so a separator inside
