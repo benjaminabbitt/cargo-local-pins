@@ -233,8 +233,8 @@ fn git_step(words: &[String], cwd: &Path) -> Option<GitStep> {
             _ => break,
         }
     }
-    let args = &words[i + 1..];
-    let places = match words.get(i)?.as_str() {
+    let (sub, args) = words.get(i..)?.split_first()?;
+    let places = match sub.as_str() {
         "commit" if commits_all(args) => vec![Place::Staged, Place::WorkTree],
         "commit" => vec![Place::Staged],
         "push" => vec![Place::Head],
@@ -412,6 +412,13 @@ mod tests {
             pre_tool(r#"{"tool_input":{"command":"ls"},"cwd":"/"}"#, render),
             None
         );
+    }
+
+    #[test]
+    fn test_place_says_where_the_lock_was_read() {
+        assert_eq!(Place::Staged.describe(), "staged");
+        assert_eq!(Place::Head.describe(), "at HEAD");
+        assert_eq!(Place::WorkTree.describe(), "in the working tree");
     }
 
     #[test]
