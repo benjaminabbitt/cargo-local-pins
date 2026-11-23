@@ -1,6 +1,10 @@
 # local-pins task runner. Requires a Rust toolchain via rustup.
 TOP := `git rev-parse --show-toplevel`
 
+# Install cargo-local-pins into $CARGO_HOME/bin (run as `cargo local-pins`).
+install:
+    cargo install --path {{TOP}} --locked --force
+
 build:
     cargo build --manifest-path {{TOP}}/Cargo.toml
 

@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tracing::debug;
 use walkdir::{DirEntry, WalkDir};
@@ -33,38 +34,94 @@ pub struct Checkout {
 /// Every checkout under `roots`, ordered by path. A checkout reachable from
 /// two roots appears once, labelled from the first root that reached it.
 pub fn scan(roots: &[PathBuf]) -> Vec<Checkout> {
-    let mut found: BTreeMap<PathBuf, Checkout> = BTreeMap::new();
+    let mut found: BTreeMap<PathBuf, String> = BTreeMap::new();
     for root in roots {
         let Ok(root) = root.canonicalize() else {
             continue;
         };
         debug!(message = logmsg::SCAN_ROOT, root = %root.display());
-        let walk = WalkDir::new(&root)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(|e| e.depth() == 0 || !skipped(e));
-        for entry in walk.flatten() {
-            if !entry.file_type().is_dir() || !entry.path().join(".git").exists() {
-                continue;
-            }
-            let path = entry.into_path();
-            if found.contains_key(&path) {
-                continue;
-            }
-            let label = label(&root, &path);
-            debug!(message = logmsg::CHECKOUT_FOUND, label = %label, path = %path.display());
-            let remotes = remotes(&path);
-            found.insert(
-                path.clone(),
-                Checkout {
-                    path,
-                    label,
-                    remotes,
-                },
-            );
+        for path in find_checkouts(&root) {
+            found.entry(path).or_insert_with_key(|path| {
+                let label = label(&root, path);
+                debug!(message = logmsg::CHECKOUT_FOUND, label = %label, path = %path.display());
+                label
+            });
         }
     }
-    found.into_values().collect()
+    let found: Vec<(PathBuf, String)> = found.into_iter().collect();
+    let remotes = parallel_map(&found, |(path, _)| remotes(path));
+    found
+        .into_iter()
+        .zip(remotes)
+        .map(|((path, label), remotes)| Checkout {
+            path,
+            label,
+            remotes,
+        })
+        .collect()
+}
+
+/// Checkout directories under `root` (itself included), walking each of its
+/// top-level subdirectories on its own thread.
+fn find_checkouts(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    if is_checkout(root) {
+        found.push(root.to_path_buf());
+    }
+    let subdirs: Vec<PathBuf> = WalkDir::new(root)
+        .min_depth(1)
+        .max_depth(1)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.file_type().is_dir() && !skipped(e))
+        .map(DirEntry::into_path)
+        .collect();
+    let per_subdir = parallel_map(&subdirs, |dir| {
+        WalkDir::new(dir)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| !skipped(e))
+            .flatten()
+            .filter(|e| e.file_type().is_dir() && is_checkout(e.path()))
+            .map(DirEntry::into_path)
+            .collect::<Vec<_>>()
+    });
+    found.extend(per_subdir.into_iter().flatten());
+    found
+}
+
+fn is_checkout(dir: &Path) -> bool {
+    dir.join(".git").exists()
+}
+
+/// `f` over `items` on a pool of threads, results in input order. Reading
+/// remotes spawns one `git` per checkout, which dominates a large scan.
+fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .min(items.len().max(1));
+    let next = AtomicUsize::new(0);
+    let mut results: Vec<(usize, R)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break out };
+                        out.push((i, f(item)));
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("scan worker panicked"))
+            .collect()
+    });
+    results.sort_by_key(|(i, _)| *i);
+    results.into_iter().map(|(_, r)| r).collect()
 }
 
 /// Hidden directories (including `.git`), `target` and `node_modules`.
