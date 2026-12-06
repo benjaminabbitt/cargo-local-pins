@@ -721,3 +721,107 @@ fn test_unpushed_local_commit_helper_is_in_scope() {
     assert_eq!(head.len(), 40);
     let _ = (f.other_url.len(), f.dep_first.len());
 }
+
+// ---- where checkouts are searched for -------------------------------------------
+
+#[test]
+fn test_show_reports_an_explicit_root_as_the_search() {
+    let f = Fx::new();
+
+    let shown = f.show(&[]);
+
+    assert_eq!(shown["search"]["mode"], "explicit", "{shown}");
+    let roots = shown["search"]["roots"].as_array().unwrap();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0], f.search().to_str().unwrap());
+}
+
+#[test]
+fn test_without_a_root_show_reports_a_walk_up_from_the_workspace_and_finds_siblings() {
+    let f = Fx::new();
+    // No `search_paths`: the walk starts at the consumer's workspace root.
+    // This temp dir is outside the real home, so the walk is bounded by the
+    // start itself and finds only what is under it.
+    fs::write(
+        f.config_path(),
+        "schema_version = 1\n[local.\"*\"]\ndep = \"dep\"\n",
+    )
+    .unwrap();
+    let inside = clone(&f.dep_url, &f.consumer.join("vendor/dep"));
+    git(&inside, &["checkout", "-q", "-b", "inner"]);
+
+    let shown = f.show(&[]);
+
+    assert_eq!(shown["search"]["mode"], "walk-up", "{shown}");
+    assert_eq!(shown["search"]["from"], f.consumer.to_str().unwrap());
+    assert_eq!(shown["search"]["to"], f.consumer.to_str().unwrap());
+    let dep = row(&shown, "dep");
+    assert_eq!(dep["checkout"]["label"], "vendor/dep", "{shown}");
+    assert_eq!(dep["candidates"].as_array().unwrap().len(), 1, "{shown}");
+}
+
+#[test]
+fn test_hooks_still_work_with_no_root_set() {
+    let f = Fx::new();
+    fs::write(
+        f.config_path(),
+        "schema_version = 1\n[local.\"*\"]\ndep = \"dep\"\n",
+    )
+    .unwrap();
+    clone(&f.dep_url, &f.consumer.join("vendor/dep"));
+
+    let done = f.cmd(&f.consumer, &["--reapply"]).assert().success();
+
+    assert_eq!(stderr_of(&done), "", "no `unset` line");
+    assert!(f.consumer.join(".cargo/local-pins.toml").exists());
+}
+
+#[test]
+fn test_an_explicit_root_overrides_the_walk_up() {
+    let f = Fx::new();
+    // A checkout beside the consumer, which a walk would find; the explicit
+    // root names only `search/`, so it is never looked at.
+    clone(&f.dep_url, &f.consumer.join("vendor/dep"));
+
+    let shown = f.show(&[]);
+
+    assert_eq!(shown["search"]["mode"], "explicit");
+    f.config("[local.\"*\"]\ndep = \"dep\"\n");
+    let shown = f.show(&[]);
+    let candidates = row(&shown, "dep")["candidates"].as_array().unwrap().clone();
+    assert!(
+        candidates
+            .iter()
+            .all(|c| !c.as_str().unwrap().contains("vendor")),
+        "{shown}"
+    );
+}
+
+#[test]
+fn test_config_search_path_add_sets_the_root_and_keeps_the_file() {
+    let f = Fx::new();
+    fs::write(
+        f.config_path(),
+        "# mine\nschema_version = 1\n[local.\"*\"]\ndep = \"dep\"  # trunk\n",
+    )
+    .unwrap();
+
+    f.cmd(
+        &f.consumer,
+        &["config", "search-path", "add", "~/workspace"],
+    )
+    .assert()
+    .success();
+    f.cmd(&f.consumer, &["config", "search-path", "add", "rel/dir"])
+        .assert()
+        .success();
+
+    let text = fs::read_to_string(f.config_path()).unwrap();
+    assert!(
+        text.contains("# mine\n") && text.contains("# trunk"),
+        "{text}"
+    );
+    assert!(text.contains("~/workspace"), "{text}");
+    let absolute = f.consumer.join("rel/dir");
+    assert!(text.contains(absolute.to_str().unwrap()), "{text}");
+}
