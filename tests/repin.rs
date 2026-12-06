@@ -361,7 +361,11 @@ fn test_repin_warns_when_a_dependency_still_pins_the_old_rev() {
 
     assert!(stderr.contains(errmsg::SPLIT_REVS), "{stderr}");
     for part in ["upstream", &head, &f.first, "mid"] {
-        assert!(stderr.contains(part), "{part}: {stderr}");
+        assert!(
+            stderr.contains(part),
+            "{part}: {stderr}\n{}",
+            f.read("Cargo.lock")
+        );
     }
     assert!(f.read("Cargo.toml").contains(&head));
     assert!(f.read("Cargo.lock").contains(&format!("#{head}")));

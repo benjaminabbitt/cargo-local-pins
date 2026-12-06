@@ -167,6 +167,12 @@ pub fn lock_splits(lock: &str, moved: &BTreeMap<String, String>) -> Vec<Split> {
         .collect()
 }
 
+/// A lock source without its `#<resolved rev>`: how a dependency entry
+/// spells the package it names.
+fn without_fragment(source: &str) -> &str {
+    source.split('#').next().unwrap_or(source)
+}
+
 /// One `[[package]]` of a lock.
 struct LockedPackage {
     name: String,
@@ -212,7 +218,7 @@ impl LockedPackage {
             .map(|s| s.trim_start_matches('(').trim_end_matches(')'));
         name == self.name
             && version.is_none_or(|v| v == self.version)
-            && source.is_none_or(|s| Some(s) == self.source.as_deref())
+            && source.is_none_or(|s| Some(s) == self.source.as_deref().map(without_fragment))
     }
 }
 
@@ -412,10 +418,10 @@ mod tests {
     /// the lock holds `lib` twice.
     fn split_lock() -> String {
         format!(
-            "{}[[package]]\nname = \"consumer\"\nversion = \"0.1.0\"\ndependencies = [\n \"lib 0.1.0 (git+https://github.com/o/lib?rev={NEW}#{NEW})\",\n \"mid\",\n]\n\n\
+            "{}[[package]]\nname = \"consumer\"\nversion = \"0.1.0\"\ndependencies = [\n \"lib 0.1.0 (git+https://github.com/o/lib?rev={NEW})\",\n \"mid\",\n]\n\n\
              [[package]]\nname = \"lib\"\nversion = \"0.1.0\"\nsource = \"git+https://github.com/o/lib?rev={NEW}#{NEW}\"\n\n\
              [[package]]\nname = \"lib\"\nversion = \"0.1.0\"\nsource = \"git+https://github.com/o/lib?rev={OLD}#{OLD}\"\n\n\
-             [[package]]\nname = \"mid\"\nversion = \"0.2.0\"\nsource = \"git+https://github.com/o/mid?rev=abc#abc0000000000000000000000000000000000000\"\ndependencies = [\n \"lib 0.1.0 (git+https://github.com/o/lib?rev={OLD}#{OLD})\",\n]\n",
+             [[package]]\nname = \"mid\"\nversion = \"0.2.0\"\nsource = \"git+https://github.com/o/mid?rev=abc#abc0000000000000000000000000000000000000\"\ndependencies = [\n \"lib 0.1.0 (git+https://github.com/o/lib?rev={OLD})\",\n]\n",
             lock_header()
         )
     }

@@ -95,6 +95,15 @@ pub enum Warning {
         rev: String,
         detail: String,
     },
+    /// After the repin, the lock holds a repinned repository at more than
+    /// one rev, because a dependency still pins another: cargo builds both
+    /// copies, so a type crossing between them fails to compile and a static
+    /// or registry in them is silently duplicated.
+    SplitRevs {
+        repo: String,
+        revs: String,
+        holders: String,
+    },
 }
 
 impl fmt::Display for Warning {
@@ -107,6 +116,7 @@ impl Diagnostic for Warning {
     fn code(&self) -> &str {
         match self {
             Warning::UnpushedHead { .. } => code!("unpushed-head"),
+            Warning::SplitRevs { .. } => code!("split-revs"),
         }
     }
 
@@ -116,6 +126,15 @@ impl Diagnostic for Warning {
                 ("repo", repo.as_str().into()),
                 ("rev", rev.as_str().into()),
                 ("detail", detail.as_str().into()),
+            ],
+            Warning::SplitRevs {
+                repo,
+                revs,
+                holders,
+            } => vec![
+                ("repo", repo.as_str().into()),
+                ("revs", revs.as_str().into()),
+                ("holders", holders.as_str().into()),
             ],
         }
     }
@@ -384,6 +403,23 @@ mod tests {
         assert_eq!(w.code(), "local-pins-unpushed-head");
         assert!(message.contains(errmsg::UNPUSHED_HEAD), "{message}");
         for part in ["rust-support", "abc123", "2 commits ahead of origin/main"] {
+            assert!(message.contains(part), "{message}");
+        }
+    }
+
+    #[test]
+    fn test_the_split_revs_warning_renders_from_the_catalog() {
+        let w = Warning::SplitRevs {
+            repo: "rust-support".into(),
+            revs: "aaa, bbb".into(),
+            holders: "taskloom 0.1.0".into(),
+        };
+
+        let message = catalog().render(&w).unwrap();
+
+        assert_eq!(w.code(), "local-pins-split-revs");
+        assert!(message.contains(errmsg::SPLIT_REVS), "{message}");
+        for part in ["rust-support", "aaa, bbb", "taskloom 0.1.0"] {
             assert!(message.contains(part), "{message}");
         }
     }

@@ -38,7 +38,7 @@ use tracing::info;
 use crate::cargo_config::{self, PATCH_FILE};
 use crate::config::Entry;
 use crate::consumer::Consumer;
-use crate::deps::{GitDep, declared_git_deps, locked_git_deps, locked_git_versions};
+use crate::deps::{GitDep, declared_git_deps, lock_splits, locked_git_deps, locked_git_versions};
 use crate::error::{Error, Warning, io};
 use crate::gitremote::{canonical, names_repo, repo_name};
 use crate::guard::{self, Place};
@@ -1224,7 +1224,26 @@ fn run_repin(args: &RepinArgs, voice: &Voice) -> Result<(), Failure> {
         return emit(voice, &report);
     }
     let lock = update_pins(&root, &patch_file, &edits, &packages, &local)?;
-    report.lock = lock.map(|_| "Cargo.lock".to_string());
+    report.lock = lock.as_ref().map(|_| "Cargo.lock".to_string());
+    if let Some(lock) = &lock {
+        for split in lock_splits(&String::from_utf8_lossy(lock), &heads) {
+            let warning = Warning::SplitRevs {
+                repo: split
+                    .repo
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&split.repo)
+                    .to_string(),
+                revs: split.revs.join(", "),
+                holders: if split.holders.is_empty() {
+                    errmsg::NO_HOLDERS.to_string()
+                } else {
+                    split.holders.join(", ")
+                },
+            };
+            let _ = voice.say(Said::Notice(&warning), &mut io::stderr());
+        }
+    }
     if args.stage {
         let mut files: Vec<String> = edits.iter().map(|(p, _, _)| relative(&root, p)).collect();
         if report.lock.is_some() && git_tracks(&root, "Cargo.lock") {

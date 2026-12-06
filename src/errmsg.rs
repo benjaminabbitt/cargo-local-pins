@@ -28,6 +28,8 @@ pub const REPIN_LOCK_FAILED: &str = "cargo update could not move Cargo.lock to t
 /// Not an error: repin's warning on a pinned HEAD the remote lacks.
 pub const UNPUSHED_HEAD: &str = "is not pushed";
 /// Not an error: repin's warning on a repinned repository the lock holds at more than one rev.
+/// What a split's holders read when the lock shows no package depending on the old rev.
+pub const NO_HOLDERS: &str = "no package the lock shows";
 pub const SPLIT_REVS: &str = "at more than one rev";
 /// Not an error: the one stderr line of a hook form with no dependency to act on.
 pub const NOTHING_TO_DO: &str =
