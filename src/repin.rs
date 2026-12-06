@@ -22,8 +22,75 @@ pub fn rewrite_revs(
     manifest: &str,
     newrev: impl Fn(&str) -> Option<String>,
 ) -> Result<(String, Vec<Change>), toml_edit::TomlError> {
-    let _ = newrev;
-    Ok((manifest.to_string(), Vec::new()))
+    let mut doc: toml_edit::DocumentMut = manifest.parse()?;
+    let mut changes = Vec::new();
+    let mut tables: Vec<&mut dyn toml_edit::TableLike> = Vec::new();
+    let root = doc.as_table_mut();
+    for (key, item) in root.iter_mut() {
+        match key.get() {
+            "dependencies" | "dev-dependencies" | "build-dependencies" => {
+                tables.extend(item.as_table_like_mut());
+            }
+            "workspace" => {
+                let deps = item
+                    .as_table_like_mut()
+                    .and_then(|w| w.get_mut("dependencies"))
+                    .and_then(|d| d.as_table_like_mut());
+                tables.extend(deps);
+            }
+            "target" => {
+                for (_, target) in item.as_table_like_mut().into_iter().flat_map(|t| t.iter_mut()) {
+                    let Some(target) = target.as_table_like_mut() else {
+                        continue;
+                    };
+                    for (key, item) in target.iter_mut() {
+                        if matches!(
+                            key.get(),
+                            "dependencies" | "dev-dependencies" | "build-dependencies"
+                        ) {
+                            tables.extend(item.as_table_like_mut());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for table in tables {
+        for (name, dep) in table.iter_mut() {
+            let Some(dep) = dep.as_table_like_mut() else {
+                continue;
+            };
+            let Some(url) = dep.get("git").and_then(|g| g.as_str()) else {
+                continue;
+            };
+            let Some(new) = newrev(url) else {
+                continue;
+            };
+            let Some(rev) = dep.get_mut("rev") else {
+                continue;
+            };
+            let Some(old) = rev.as_str().map(str::to_string) else {
+                continue;
+            };
+            if old == new {
+                continue;
+            }
+            let decor = rev.as_value().map(|v| v.decor().clone());
+            let mut value = toml_edit::Value::from(new.as_str());
+            if let Some(decor) = decor {
+                *value.decor_mut() = decor;
+            }
+            *rev = toml_edit::Item::Value(value);
+            let package = dep
+                .get("package")
+                .and_then(|p| p.as_str())
+                .unwrap_or(name.get())
+                .to_string();
+            changes.push(Change { package, old, new });
+        }
+    }
+    Ok((doc.to_string(), changes))
 }
 
 #[cfg(test)]
