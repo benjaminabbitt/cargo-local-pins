@@ -758,7 +758,44 @@ fn run_repin(args: &RepinArgs, format: Format) -> Result<(), Failure> {
     }
     let lock = update_pins(&root, &edits, &packages, &local)?;
     report.lock = lock.map(|_| "Cargo.lock".to_string());
+    if args.stage {
+        let mut files: Vec<String> = edits.iter().map(|(p, _, _)| relative(&root, p)).collect();
+        if report.lock.is_some() && git_tracks(&root, "Cargo.lock") {
+            files.push("Cargo.lock".to_string());
+        }
+        git_add(&root, &files)?;
+        report.staged = files;
+    }
     emit(format, &report)
+}
+
+/// Whether git tracks `file` (relative to `root`).
+fn git_tracks(root: &Path, file: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "--error-unmatch", "--", file])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// `git add` exactly `files` (relative to `root`).
+fn git_add(root: &Path, files: &[String]) -> Result<(), Error> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["add", "--"])
+        .args(files)
+        .output()
+        .map_err(|e| io("running git add", e))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(io(
+            "git add",
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ))
+    }
 }
 
 /// `path` relative to `root`, for display.
