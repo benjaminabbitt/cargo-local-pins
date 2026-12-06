@@ -624,3 +624,117 @@ fn test_apply_over_an_unpatched_lock_refreshes_the_saved_lock_for_clear() {
     f.cmd_in(&f.consumer, &["clear"]).assert().success();
     assert_eq!(f.read("Cargo.lock"), newer);
 }
+
+// ---- the whole flow under hand-written git hooks -----------------------------
+
+impl Fx {
+    /// The four hooks the README shows, as plain scripts calling the built
+    /// binary the way `cargo local-pins` does.
+    fn install_hooks(&self) {
+        let bin = Command::cargo_bin("cargo-local-pins").unwrap();
+        let bin = bin.get_program().to_string_lossy().into_owned();
+        let env = format!(
+            "export CARGO_HOME='{}' XDG_CONFIG_HOME='{}'\n",
+            self.tmp.path().join("cargo-home").display(),
+            self.tmp.path().join("xdg").display()
+        );
+        let search = self.search();
+        let run = |verb: &str| {
+            format!(
+                "'{bin}' local-pins {verb} --search-path '{}'",
+                search.display()
+            )
+        };
+        let hooks = [
+            ("pre-commit", format!("{}\n", run("repin --stage"))),
+            ("post-commit", format!("{} || true\n", run("--reapply"))),
+            (
+                "post-checkout",
+                format!("[ \"$3\" = 1 ] || exit 0\n{} || true\n", run("--reapply")),
+            ),
+            ("post-merge", format!("{} || true\n", run("--reapply"))),
+        ];
+        for (name, body) in hooks {
+            let path = self.consumer.join(".git/hooks").join(name);
+            fs::write(&path, format!("#!/bin/sh\n{env}{body}")).unwrap();
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+            fs::set_permissions(&path, perms).unwrap();
+        }
+    }
+
+    fn edit_and_commit(&self) {
+        fs::write(
+            self.consumer.join("src/main.rs"),
+            "fn main() { /* edit */ }\n",
+        )
+        .unwrap();
+        git(&self.consumer, &["add", "src/main.rs"]);
+        git(&self.consumer, &["commit", "-q", "-m", "edit"]);
+    }
+}
+
+#[test]
+fn test_without_the_hooks_a_commit_carries_the_old_pin() {
+    let f = Fx::new();
+    f.apply();
+    f.advance_pushed();
+
+    f.edit_and_commit();
+
+    assert!(git(&f.consumer, &["show", "HEAD:Cargo.toml"]).contains(&f.first));
+}
+
+#[test]
+fn test_pre_commit_then_post_commit_commit_the_new_pin_and_unpatched_lock_then_patch_again() {
+    let f = Fx::new();
+    f.apply();
+    let head = f.advance_unpushed();
+    f.install_hooks();
+
+    f.edit_and_commit();
+
+    let committed = git(&f.consumer, &["show", "--name-only", "--format=", "HEAD"]);
+    let mut files: Vec<&str> = committed.lines().collect();
+    files.sort();
+    assert_eq!(files, ["Cargo.lock", "Cargo.toml", "src/main.rs"]);
+    assert!(git(&f.consumer, &["show", "HEAD:Cargo.toml"]).contains(&head));
+    let lock = git(&f.consumer, &["show", "HEAD:Cargo.lock"]);
+    assert!(
+        lock.contains(&format!("#{head}")) && lock.contains("source = \"git+"),
+        "{lock}"
+    );
+    assert!(f.patch_file().exists());
+    assert!(
+        !f.lock_source_of_dep_is_git(),
+        "post-commit patched the working tree again"
+    );
+    f.cmd_in(&f.consumer, &["check"]).assert().success();
+    // Only the patched lock (and the .gitignore entry apply added) differ from HEAD.
+    let dirty = git(
+        &f.consumer,
+        &["status", "--porcelain", "--untracked-files=no"],
+    );
+    assert!(dirty.contains("M Cargo.lock"), "{dirty}");
+    assert!(
+        !dirty.contains("Cargo.toml") && !dirty.contains("main.rs"),
+        "{dirty}"
+    );
+}
+
+#[test]
+fn test_post_checkout_and_post_merge_patch_the_working_tree_again() {
+    let f = Fx::new();
+    f.apply();
+    f.install_hooks();
+    let unpatched = |f: &Fx| fs::copy(f.saved_lock(), f.consumer.join("Cargo.lock")).unwrap();
+
+    unpatched(&f);
+    git(&f.consumer, &["checkout", "-q", "-b", "topic"]);
+    assert!(!f.lock_source_of_dep_is_git(), "post-checkout");
+
+    unpatched(&f);
+    git(&f.consumer, &["checkout", "-q", "main"]);
+    git(&f.consumer, &["merge", "-q", "topic"]);
+    assert!(!f.lock_source_of_dep_is_git(), "post-merge");
+}
