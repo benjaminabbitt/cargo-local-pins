@@ -315,7 +315,8 @@ fn test_repin_json_names_the_warning_code() {
         .clone();
 
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(v["warnings"][0]["code"], "local-pins-unpushed-head", "{v}");
+    assert_eq!(v["notes"][0]["code"], "local-pins-unpushed-head", "{v}");
+    assert!(v["value"].get("warnings").is_none(), "{v}");
 }
 
 // ---- several checkouts -------------------------------------------------------

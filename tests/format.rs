@@ -57,6 +57,17 @@ fn json(bytes: &[u8]) -> serde_json::Value {
         .unwrap_or_else(|e| panic!("not json ({e}): {}", String::from_utf8_lossy(bytes)))
 }
 
+/// An answer: the family's envelope, its `value` returned once the envelope
+/// itself is checked.
+fn answer(bytes: &[u8], type_name: &str) -> serde_json::Value {
+    let v = json(bytes);
+    assert_eq!(v["tidemark"], 1, "{v}");
+    assert_eq!(v["source"], "local-pins", "{v}");
+    assert_eq!(v["type"], type_name, "{v}");
+    assert!(v["error"].is_null(), "{v}");
+    v["value"].clone()
+}
+
 // ---- apply ---------------------------------------------------------------
 
 #[test]
@@ -65,7 +76,7 @@ fn test_apply_off_a_terminal_answers_in_json() {
 
     let out = f.run(&["--dry-run"]).success().get_output().stdout.clone();
 
-    let v = json(&out);
+    let v = answer(&out, "local-pins.cli.v1.Apply");
     assert_eq!(v["dry_run"], true);
     assert_eq!(v["written"], serde_json::Value::Null);
     assert_eq!(v["patched"][0]["name"], "dep");
@@ -93,7 +104,7 @@ fn test_apply_json_reports_what_it_wrote() {
 
     let out = f.run(&["--yes"]).success().get_output().stdout.clone();
 
-    let v = json(&out);
+    let v = answer(&out, "local-pins.cli.v1.Apply");
     assert_eq!(v["dry_run"], false);
     assert_eq!(
         v["written"],
@@ -107,7 +118,7 @@ fn test_apply_json_lists_kept_dependencies_with_a_reason() {
 
     let out = f.run(&["--yes"]).success().get_output().stdout.clone();
 
-    let v = json(&out);
+    let v = answer(&out, "local-pins.cli.v1.Apply");
     assert_eq!(v["patched"], serde_json::json!([]));
     assert_eq!(v["kept"][0]["name"], "dep");
     assert_eq!(v["kept"][0]["reason"], "no-checkout");
@@ -196,7 +207,7 @@ fn test_scan_json_is_an_array_of_checkouts() {
         .stdout
         .clone();
 
-    let v = json(&out);
+    let v = answer(&out, "local-pins.cli.v1.Scan");
     assert_eq!(v[0]["label"], "dev/dep");
     assert_eq!(v[0]["path"], f.checkout("dev/dep").to_str().unwrap());
     assert!(v[0]["remotes"][0].as_str().unwrap().starts_with("file://"));
@@ -263,7 +274,7 @@ fn test_version_json_names_the_tool() {
         .clone();
 
     assert_eq!(
-        json(&out),
+        answer(&out, "local-pins.cli.v1.Version"),
         serde_json::json!({"name": "local-pins", "version": env!("CARGO_PKG_VERSION")})
     );
 }

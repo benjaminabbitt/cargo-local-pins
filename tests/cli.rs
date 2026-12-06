@@ -215,6 +215,7 @@ fn test_apply_json_lists_the_config_files_it_edited() {
         .stdout
         .clone();
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let v = &v["value"];
 
     assert_eq!(
         v["config_edits"],

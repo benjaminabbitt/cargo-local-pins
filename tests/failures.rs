@@ -89,7 +89,9 @@ impl Fx {
             .get_output()
             .stdout
             .clone();
-        serde_json::from_slice(&out).unwrap()
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["type"], "local-pins.cli.v1.Apply", "{v}");
+        v["value"].clone()
     }
 
     fn lock(&self) -> String {

@@ -124,8 +124,10 @@ impl Fx {
         let mut args = vec!["config", "show", "--format", "json"];
         args.extend_from_slice(extra);
         let out = self.cmd(dir, &args).assert().success().get_output().clone();
-        serde_json::from_slice(&out.stdout)
-            .unwrap_or_else(|e| panic!("not json ({e}): {}", String::from_utf8_lossy(&out.stdout)))
+        let v: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("not json ({e}): {}", String::from_utf8_lossy(&out.stdout)));
+        assert_eq!(v["type"], "local-pins.cli.v1.ConfigShow", "{v}");
+        v["value"].clone()
     }
 
     fn show(&self, extra: &[&str]) -> Value {
@@ -868,4 +870,115 @@ fn test_config_search_path_add_sets_the_root_and_keeps_the_file() {
     assert!(text.contains("~/workspace"), "{text}");
     let absolute = f.consumer.join("rel/dir");
     assert!(text.contains(absolute.to_str().unwrap()), "{text}");
+}
+
+// ---- the family's envelope, for every JSON answer -------------------------------
+
+/// A command's stdout as the one envelope document.
+fn envelope(f: &Fx, dir: &Path, args: &[&str]) -> Value {
+    let mut all = vec!["--format", "json"];
+    all.extend_from_slice(args);
+    let out = f.cmd(dir, &all).assert().get_output().clone();
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("not json ({e}): {}", String::from_utf8_lossy(&out.stdout)))
+}
+
+fn assert_envelope(v: &Value, type_name: &str) {
+    assert_eq!(v["tidemark"], 1, "{v}");
+    assert_eq!(v["source"], "local-pins", "{v}");
+    assert_eq!(v["type"], type_name, "{v}");
+    assert!(!v["value"].is_null(), "{v}");
+    assert_eq!(v["notes"], serde_json::json!([]), "{v}");
+    assert!(v["error"].is_null(), "{v}");
+}
+
+#[test]
+fn test_every_json_answer_is_an_envelope_naming_its_type() {
+    let f = Fx::new();
+    f.config("[local.\"*\"]\ndep = \"dep/main\"\n");
+
+    let scan = envelope(&f, &f.consumer, &["scan"]);
+    assert_envelope(&scan, "local-pins.cli.v1.Scan");
+    assert!(scan["value"].as_array().unwrap().len() >= 2, "{scan}");
+
+    let show = envelope(&f, &f.consumer, &["config", "show"]);
+    assert_envelope(&show, "local-pins.cli.v1.ConfigShow");
+    assert_eq!(show["value"]["dependencies"][0]["name"], "dep");
+
+    let apply = envelope(&f, &f.consumer, &["--dry-run"]);
+    assert_envelope(&apply, "local-pins.cli.v1.Apply");
+    assert_eq!(apply["value"]["dry_run"], true);
+
+    let repin = envelope(&f, &f.consumer, &["repin", "--dry-run"]);
+    assert_envelope(&repin, "local-pins.cli.v1.Repin");
+    assert!(repin["value"]["repinned"].is_array(), "{repin}");
+
+    let check = envelope(&f, &f.consumer, &["check"]);
+    assert_envelope(&check, "local-pins.cli.v1.Check");
+    assert_eq!(check["value"]["ok"], true);
+
+    let clear = envelope(&f, &f.consumer, &["clear"]);
+    assert_envelope(&clear, "local-pins.cli.v1.Clear");
+
+    let version = envelope(&f, &f.consumer, &["version"]);
+    assert_envelope(&version, "local-pins.cli.v1.Version");
+    assert_eq!(version["value"]["name"], "local-pins");
+
+    let added = envelope(&f, &f.consumer, &["config", "add", "other", "--pick", "o"]);
+    assert_envelope(&added, "local-pins.cli.v1.ConfigWritten");
+    assert_eq!(added["value"]["dep"], "other");
+
+    let root = envelope(&f, &f.consumer, &["config", "search-path", "add", "~/w"]);
+    assert_envelope(&root, "local-pins.cli.v1.ConfigWritten");
+    assert_eq!(root["value"]["label"], "~/w");
+}
+
+#[test]
+fn test_an_answer_and_a_failure_share_the_envelope_shape() {
+    let f = Fx::new();
+    fs::write(f.config_path(), "schema_version = 99\n").unwrap();
+
+    let failed = envelope(&f, &f.consumer, &["config", "show"]);
+
+    assert_eq!(failed["tidemark"], 1);
+    assert_eq!(failed["source"], "local-pins");
+    assert!(
+        failed["type"].is_null() && failed["value"].is_null(),
+        "{failed}"
+    );
+    assert_eq!(failed["error"]["code"], "local-pins-bad-config");
+}
+
+#[test]
+fn test_repin_says_the_unpushed_head_as_an_envelope_note() {
+    let f = Fx::new();
+    f.config("[local.\"*\"]\ndep = \"dep/main\"\n");
+    local_commit(&f.checkout("dep/main"));
+
+    let repin = envelope(&f, &f.consumer, &["repin"]);
+
+    assert_eq!(repin["type"], "local-pins.cli.v1.Repin");
+    let notes = repin["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1, "{repin}");
+    assert_eq!(notes[0]["code"], "local-pins-unpushed-head");
+    assert!(repin["value"].get("warnings").is_none(), "{repin}");
+}
+
+#[test]
+fn test_the_companion_program_answers_in_the_same_envelope() {
+    let f = Fx::new();
+
+    let out = Command::cargo_bin("ctxloom-companion-local-pins")
+        .unwrap()
+        .args(["version", "--format", "json"])
+        .current_dir(&f.consumer)
+        .env("XDG_CONFIG_HOME", f.tmp.path().join("xdg"))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_envelope(&v, "local-pins.cli.v1.Version");
 }

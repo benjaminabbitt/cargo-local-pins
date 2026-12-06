@@ -18,7 +18,8 @@
 //! ```
 //!
 //! Every command takes `--format text|json` (json when stdout is not a
-//! terminal); `loadout` speaks only yaml.
+//! terminal, as the family's envelope for answers and failures alike);
+//! `loadout` speaks only yaml.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -30,8 +31,8 @@ use clap::{Args, Parser, Subcommand};
 use cli_support::{Failure, Said, Voice};
 use companion::{Asked, Version};
 use exit_code::Exit;
-use presentation::{Catalog, Format, Render, render};
-use serde::Serialize;
+use presentation::{Catalog, Format, Render, Typed};
+use serde::{Serialize, Serializer};
 use tracing::info;
 
 use crate::cargo_config::{self, PATCH_FILE};
@@ -253,60 +254,68 @@ pub fn main(mode: Mode) -> ExitCode {
     let default_format = Format::choose(false, None, stdout_is_terminal);
     let catalog =
         Catalog::en_us(&[EN_US, companion::EN_US, cli_support::EN_US]).expect("the catalogs load");
-    let result = run(cli, default_format);
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err((failure, format)) => {
-            let voice = Voice::new(PROGRAM, format, &catalog);
-            let _ = voice.say(Said::Failure(&failure), &mut io::stderr());
-            let _ = voice.close(&mut io::stdout());
-            failure.exit.process(false)
-        }
-    }
+    run(cli, default_format, &catalog)
 }
 
-fn run(cli: Cli, default_format: Format) -> Result<(), (Failure, Format)> {
+/// Say a failure as the voice does (words on stderr, or the envelope's
+/// `error` on stdout) and end with its exit.
+fn fail(voice: &Voice, failure: Failure) -> ExitCode {
+    let _ = voice.say(Said::Failure(&failure), &mut io::stderr());
+    let _ = voice.close(&mut io::stdout());
+    failure.exit.process(false)
+}
+
+fn run(cli: Cli, default_format: Format, catalog: &Catalog) -> ExitCode {
     let asked = match cli.format.as_deref().map(str::parse::<Asked>) {
         None => None,
         Some(Ok(asked)) => Some(asked),
-        Some(Err(unknown)) => return Err((refused(unknown), default_format)),
+        Some(Err(unknown)) => {
+            return fail(
+                &Voice::new(PROGRAM, default_format, catalog),
+                refused(unknown),
+            );
+        }
     };
     let format = match asked {
         Some(Asked::Format(f)) => f,
         _ => default_format,
     };
-    let with_format = |r: Result<(), Failure>| r.map_err(|f| (f, format));
+    let voice = Voice::new(PROGRAM, format, catalog);
+    match dispatch(cli, asked, &voice) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(failure) => fail(&voice, failure),
+    }
+}
+
+fn dispatch(cli: Cli, asked: Option<Asked>, voice: &Voice) -> Result<(), Failure> {
     match cli.command {
         Some(Cmd::Loadout) => {
-            with_format(companion::loadout(asked, LOADOUT, &mut io::stdout()).map_err(Failure::of))
+            companion::loadout(asked, LOADOUT, &mut io::stdout()).map_err(Failure::of)
         }
         // Every other command speaks text or json; yaml is refused.
-        _ if asked == Some(Asked::Yaml) => Err((
-            refused(presentation::UnknownFormat {
-                value: "yaml".into(),
-            }),
-            default_format,
-        )),
-        Some(Cmd::Version) => with_format(emit(
-            format,
-            &Version {
+        _ if asked == Some(Asked::Yaml) => Err(refused(presentation::UnknownFormat {
+            value: "yaml".into(),
+        })),
+        Some(Cmd::Version) => emit(
+            voice,
+            &VersionView(Version {
                 name: PROGRAM,
                 version: env!("CARGO_PKG_VERSION"),
                 lock_protocol: 0,
-            },
-        )),
-        Some(Cmd::Scan { search }) => with_format(run_scan(&search, format)),
-        Some(Cmd::Clear) => with_format(run_clear(format)),
-        Some(Cmd::Repin(args)) => with_format(run_repin(&args, format)),
-        Some(Cmd::Config { cmd }) => with_format(run_config(&cmd, format)),
-        Some(Cmd::Check) => with_format(run_check(format)),
+            }),
+        ),
+        Some(Cmd::Scan { search }) => run_scan(&search, voice),
+        Some(Cmd::Clear) => run_clear(voice),
+        Some(Cmd::Repin(args)) => run_repin(&args, voice),
+        Some(Cmd::Config { cmd }) => run_config(&cmd, voice),
+        Some(Cmd::Check) => run_check(voice),
         Some(Cmd::Hook {
             event: HookEvent::PreTool,
         }) => {
             run_pre_tool();
             Ok(())
         }
-        None => with_format(run_apply(&cli.apply, format)),
+        None => run_apply(&cli.apply, voice),
     }
 }
 
@@ -316,6 +325,10 @@ fn run(cli: Cli, default_format: Format) -> Result<(), (Failure, Format)> {
 struct CheckReport {
     ok: bool,
     checked: [&'static str; 2],
+}
+
+impl View for CheckReport {
+    const TYPE: &'static str = "local-pins.cli.v1.Check";
 }
 
 impl Render for CheckReport {
@@ -328,11 +341,11 @@ impl Render for CheckReport {
     }
 }
 
-fn run_check(format: Format) -> Result<(), Failure> {
+fn run_check(voice: &Voice) -> Result<(), Failure> {
     let here = std::env::current_dir().map_err(|e| io("reading the current directory", e))?;
     guard::check(&here, &[Place::Staged, Place::Head])?;
     emit(
-        format,
+        voice,
         &CheckReport {
             ok: true,
             checked: ["staged", "HEAD"],
@@ -359,8 +372,47 @@ fn refused(cause: impl coded_diagnostic::Diagnostic + 'static) -> Failure {
     Failure::new(cause, Exit::REFUSED)
 }
 
-fn emit(format: Format, view: &impl Render) -> Result<(), Failure> {
-    render(&mut io::stdout(), format, view).map_err(|e| Failure::of(io("writing the answer", e)))
+/// A [`Render`]ed answer that names its schema: the envelope's `type`.
+trait View: Render {
+    /// The value's schema name, versioned (`local-pins.cli.v1.Scan`).
+    const TYPE: &'static str;
+}
+
+/// A view's JSON as the envelope's value.
+struct Doc<'a, V>(&'a V);
+
+impl<V: View> Typed for Doc<'_, V> {
+    const TYPE: &'static str = V::TYPE;
+}
+
+impl<V: View> Serialize for Doc<'_, V> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.json().serialize(serializer)
+    }
+}
+
+/// Say a command's answer: the words under text, the envelope under json.
+fn emit<V: View>(voice: &Voice, view: &V) -> Result<(), Failure> {
+    voice
+        .answer(&mut io::stdout(), &Doc(view), |out| view.text(out))
+        .map_err(|e| Failure::of(io("writing the answer", e)))
+}
+
+/// `version`'s answer: companion's, named.
+struct VersionView<'a>(Version<'a>);
+
+impl Render for VersionView<'_> {
+    fn json(&self) -> impl Serialize + '_ {
+        &self.0
+    }
+
+    fn text(&self, out: &mut dyn Write) -> io::Result<()> {
+        self.0.text(out)
+    }
+}
+
+impl View for VersionView<'_> {
+    const TYPE: &'static str = "local-pins.cli.v1.Version";
 }
 
 // ---- cargo -----------------------------------------------------------------
@@ -505,6 +557,10 @@ struct ScanRow {
 
 struct ScanReport(Vec<ScanRow>);
 
+impl View for ScanReport {
+    const TYPE: &'static str = "local-pins.cli.v1.Scan";
+}
+
 impl Render for ScanReport {
     fn json(&self) -> impl Serialize + '_ {
         &self.0
@@ -521,7 +577,7 @@ impl Render for ScanReport {
     }
 }
 
-fn run_scan(search: &SearchArgs, format: Format) -> Result<(), Failure> {
+fn run_scan(search: &SearchArgs, voice: &Voice) -> Result<(), Failure> {
     let rows = search_plan(search, &search_start()?)?
         .scan()
         .into_iter()
@@ -531,18 +587,18 @@ fn run_scan(search: &SearchArgs, format: Format) -> Result<(), Failure> {
             remotes: c.remotes,
         })
         .collect();
-    emit(format, &ScanReport(rows))
+    emit(voice, &ScanReport(rows))
 }
 
 // ---- config ----------------------------------------------------------------
 
-fn run_config(cmd: &ConfigCmd, format: Format) -> Result<(), Failure> {
+fn run_config(cmd: &ConfigCmd, voice: &Voice) -> Result<(), Failure> {
     match cmd {
-        ConfigCmd::Add(args) => run_config_add(args, format),
-        ConfigCmd::Show(args) => run_config_show(args, format),
+        ConfigCmd::Add(args) => run_config_add(args, voice),
+        ConfigCmd::Show(args) => run_config_show(args, voice),
         ConfigCmd::SearchPath {
             cmd: SearchPathCmd::Add { dir },
-        } => run_search_path_add(dir, format),
+        } => run_search_path_add(dir, voice),
     }
 }
 
@@ -553,6 +609,10 @@ struct ConfigWritten {
     key: Option<String>,
     dep: Option<String>,
     label: String,
+}
+
+impl View for ConfigWritten {
+    const TYPE: &'static str = "local-pins.cli.v1.ConfigWritten";
 }
 
 impl Render for ConfigWritten {
@@ -572,7 +632,7 @@ impl Render for ConfigWritten {
     }
 }
 
-fn run_config_add(args: &ConfigAddArgs, format: Format) -> Result<(), Failure> {
+fn run_config_add(args: &ConfigAddArgs, voice: &Voice) -> Result<(), Failure> {
     let (file, _) = home_config()?;
     let key = if args.every_project {
         config::EVERY_PROJECT.to_string()
@@ -581,7 +641,7 @@ fn run_config_add(args: &ConfigAddArgs, format: Format) -> Result<(), Failure> {
     };
     config::add(&host_fs()?, &file, &key, &args.dep, &args.pick).map_err(bad_config)?;
     emit(
-        format,
+        voice,
         &ConfigWritten {
             file: file.display().to_string(),
             key: Some(key),
@@ -591,7 +651,7 @@ fn run_config_add(args: &ConfigAddArgs, format: Format) -> Result<(), Failure> {
     )
 }
 
-fn run_search_path_add(dir: &str, format: Format) -> Result<(), Failure> {
+fn run_search_path_add(dir: &str, voice: &Voice) -> Result<(), Failure> {
     let (file, _) = home_config()?;
     // The config resolves a relative path against the home, so a relative
     // one given here is written as the absolute path it names from here.
@@ -606,7 +666,7 @@ fn run_search_path_add(dir: &str, format: Format) -> Result<(), Failure> {
     };
     config::add_search_path(&host_fs()?, &file, &stored).map_err(bad_config)?;
     emit(
-        format,
+        voice,
         &ConfigWritten {
             file: file.display().to_string(),
             key: None,
@@ -677,6 +737,10 @@ struct ShowReport {
     dependencies: Vec<ShownDependency>,
 }
 
+impl View for ShowReport {
+    const TYPE: &'static str = "local-pins.cli.v1.ConfigShow";
+}
+
 impl Render for ShowReport {
     fn json(&self) -> impl Serialize + '_ {
         self
@@ -738,7 +802,7 @@ impl Render for ShowReport {
     }
 }
 
-fn run_config_show(args: &ConfigShowArgs, format: Format) -> Result<(), Failure> {
+fn run_config_show(args: &ConfigShowArgs, voice: &Voice) -> Result<(), Failure> {
     let root = workspace_root()?;
     let patch_file = root.join(".cargo").join(PATCH_FILE);
     let deps = project_git_deps(&root, &patch_file)?;
@@ -823,7 +887,7 @@ fn run_config_show(args: &ConfigShowArgs, format: Format) -> Result<(), Failure>
         },
     };
     emit(
-        format,
+        voice,
         &ShowReport {
             consumer: ShownConsumer {
                 root: root.display().to_string(),
@@ -850,6 +914,10 @@ struct ClearReport {
     restored_lock: Option<String>,
 }
 
+impl View for ClearReport {
+    const TYPE: &'static str = "local-pins.cli.v1.Clear";
+}
+
 impl Render for ClearReport {
     fn json(&self) -> impl Serialize + '_ {
         self
@@ -867,7 +935,7 @@ impl Render for ClearReport {
     }
 }
 
-fn run_clear(format: Format) -> Result<(), Failure> {
+fn run_clear(voice: &Voice) -> Result<(), Failure> {
     let root = workspace_root()?;
     let patch_file = root.join(".cargo").join(PATCH_FILE);
     let removed = if patch_file.exists() {
@@ -886,7 +954,7 @@ fn run_clear(format: Format) -> Result<(), Failure> {
         _ => None,
     };
     emit(
-        format,
+        voice,
         &ClearReport {
             removed,
             patch_file: patch_file.display().to_string(),
@@ -932,22 +1000,19 @@ struct RepinRow {
 }
 
 #[derive(Serialize)]
-struct WarningRow {
-    code: String,
-    message: String,
-}
-
-#[derive(Serialize)]
 struct RepinReport {
     dry_run: bool,
     repinned: Vec<RepinRow>,
     /// Packages left alone: no local checkout of their repository.
     kept: Vec<KeptRow>,
-    warnings: Vec<WarningRow>,
     /// The lock rewritten, or null.
     lock: Option<String>,
     /// The files `git add`ed (`--stage`).
     staged: Vec<String>,
+}
+
+impl View for RepinReport {
+    const TYPE: &'static str = "local-pins.cli.v1.Repin";
 }
 
 impl Render for RepinReport {
@@ -1025,7 +1090,7 @@ fn workspace_manifests(no_deps_json: &str) -> Result<Vec<PathBuf>, Error> {
     Ok(found.into_iter().collect())
 }
 
-fn run_repin(args: &RepinArgs, format: Format) -> Result<(), Failure> {
+fn run_repin(args: &RepinArgs, voice: &Voice) -> Result<(), Failure> {
     let root = workspace_root()?;
     let patch_file = root.join(".cargo").join(PATCH_FILE);
     let meta = metadata(&["--no-deps"])?;
@@ -1037,7 +1102,6 @@ fn run_repin(args: &RepinArgs, format: Format) -> Result<(), Failure> {
         dry_run: args.dry_run,
         repinned: Vec::new(),
         kept: Vec::new(),
-        warnings: Vec::new(),
         lock: None,
         staged: Vec::new(),
     };
@@ -1066,7 +1130,7 @@ fn run_repin(args: &RepinArgs, format: Format) -> Result<(), Failure> {
     )?;
     if idle {
         eprintln!("local-pins: {}", errmsg::NOTHING_TO_DO);
-        return emit(format, &report);
+        return emit(voice, &report);
     }
     if args.stage {
         for line in skip_ambiguous(&mut choices, &picks) {
@@ -1079,7 +1143,7 @@ fn run_repin(args: &RepinArgs, format: Format) -> Result<(), Failure> {
     }
 
     // What each repository's chosen checkout is; refuse before any write.
-    let catalog = Catalog::en_us(&[EN_US]).map_err(|e| io("loading the messages", e))?;
+    let mut warnings: Vec<Warning> = Vec::new();
     let mut heads: BTreeMap<String, String> = BTreeMap::new();
     let mut local: Vec<(String, PathBuf)> = Vec::new();
     for (repo, choice) in &choices {
@@ -1124,17 +1188,14 @@ fn run_repin(args: &RepinArgs, format: Format) -> Result<(), Failure> {
                 rev: seen.head.clone(),
                 detail,
             };
-            report.warnings.push(WarningRow {
-                code: coded_diagnostic::Diagnostic::code(&warning).to_string(),
-                message: catalog.message(&warning),
-            });
+            warnings.push(warning);
         }
         let key = canonical(&repo.url).unwrap_or_else(|| repo.url.clone());
         heads.insert(key, seen.head);
         local.push((repo.url.clone(), checkout.path.clone()));
     }
-    for w in &report.warnings {
-        eprintln!("warning: {}", w.message);
+    for warning in &warnings {
+        let _ = voice.say(Said::Notice(warning), &mut io::stderr());
     }
 
     // The new text of every manifest that pins one of them.
@@ -1160,7 +1221,7 @@ fn run_repin(args: &RepinArgs, format: Format) -> Result<(), Failure> {
         }
     }
     if edits.is_empty() || args.dry_run {
-        return emit(format, &report);
+        return emit(voice, &report);
     }
     let lock = update_pins(&root, &patch_file, &edits, &packages, &local)?;
     report.lock = lock.map(|_| "Cargo.lock".to_string());
@@ -1172,7 +1233,7 @@ fn run_repin(args: &RepinArgs, format: Format) -> Result<(), Failure> {
         git_add(&root, &files)?;
         report.staged = files;
     }
-    emit(format, &report)
+    emit(voice, &report)
 }
 
 /// Whether git tracks `file` (relative to `root`).
@@ -1439,6 +1500,10 @@ struct ApplyReport {
     idle: bool,
 }
 
+impl View for ApplyReport {
+    const TYPE: &'static str = "local-pins.cli.v1.Apply";
+}
+
 impl Render for ApplyReport {
     fn json(&self) -> impl Serialize + '_ {
         self
@@ -1491,12 +1556,12 @@ impl Render for ApplyReport {
     }
 }
 
-fn run_apply(args: &ApplyArgs, format: Format) -> Result<(), Failure> {
+fn run_apply(args: &ApplyArgs, voice: &Voice) -> Result<(), Failure> {
     if args.reapply {
         reapply(args);
         return Ok(());
     }
-    emit(format, &plan_apply(args)?)
+    emit(voice, &plan_apply(args)?)
 }
 
 /// The hook form of apply: patches the target set (the config's dependencies

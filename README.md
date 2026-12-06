@@ -300,6 +300,24 @@ cargo local-pins --reapply || true
 `cargo local-pins check` after `repin --stage` catches a `git commit -a` that
 would take a patched lock.
 
+## JSON output
+
+`--format json` (the default when stdout is not a terminal) prints one
+document, the family's envelope, for an answer and for a failure alike:
+
+```json
+{ "tidemark": 1, "source": "local-pins", "type": "local-pins.cli.v1.Scan",
+  "value": [ ... ], "notes": [], "error": null }
+```
+
+`type` names the value's schema (`Scan`, `Apply`, `Repin`, `Clear`, `Check`,
+`Version`, `ConfigShow`, `ConfigWritten`, all under `local-pins.cli.v1.`);
+`notes` holds what the command said and went on (repin's `unpushed-head`
+warning, with its `code`); a failure is `type` and `value` null and `error` the
+diagnostic (`error.code`, `error.message`, `error.ext.exit`), on stdout, with
+the exit code as usual. Not envelopes: `loadout` (yaml, as the companion
+protocol has it) and `hook pre-tool` (the host's own decision JSON).
+
 ## Development
 
     just check          # fmt-check, clippy -D warnings, tests

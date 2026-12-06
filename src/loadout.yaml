@@ -56,7 +56,9 @@ run:
           `--pick <repo-or-crate>=<label>`. Without a terminal it refuses
           (exit 48) and lists the choices.
         - `--dry-run` shows the plan; off a terminal it writes only with
-          `--yes`. Output is json off a terminal; `--format text` for words.
+          `--yes`. Output is json off a terminal, always the family's envelope
+          (`tidemark`, `source`, `type`, `value`, `notes`, `error`; a failure
+          is `error.code` on stdout); `--format text` for words.
         - `cargo local-pins scan` lists checkouts on the search path;
           `cargo local-pins clear` removes the patch file.
         - `cargo local-pins repin [NAME]...` moves each pinned `rev` (every
