@@ -32,14 +32,14 @@ use tracing::info;
 
 use crate::cargo_config::{self, PATCH_FILE};
 use crate::deps::{GitDep, declared_git_deps, locked_git_deps, locked_git_versions};
-use crate::error::{Error, io};
+use crate::error::{Error, Warning, io};
 use crate::gitremote::{canonical, names_repo, repo_name};
 use crate::guard::{self, Place};
 use crate::locate::find_package;
 use crate::render::{Patch, render as render_patch};
 use crate::scan::{Checkout, Index, scan};
 use crate::select::{self, Selection, select};
-use crate::{EN_US, LOADOUT, config, errmsg, gitignore, logmsg};
+use crate::{EN_US, LOADOUT, config, errmsg, gitignore, logmsg, repin};
 
 const PROGRAM: &str = "local-pins";
 const UNUSED_PATCH_WARNING: &str = "was not used in the crate graph";
@@ -530,9 +530,298 @@ fn saved_lock_path(root: &Path) -> Option<PathBuf> {
 
 // ---- repin -------------------------------------------------------------------
 
+#[derive(Serialize)]
+struct RepinRow {
+    file: String,
+    package: String,
+    old: String,
+    new: String,
+}
+
+#[derive(Serialize)]
+struct WarningRow {
+    code: String,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct RepinReport {
+    dry_run: bool,
+    repinned: Vec<RepinRow>,
+    /// Packages left alone: no local checkout of their repository.
+    kept: Vec<KeptRow>,
+    warnings: Vec<WarningRow>,
+    /// The lock rewritten, or null.
+    lock: Option<String>,
+    /// The files `git add`ed (`--stage`).
+    staged: Vec<String>,
+}
+
+impl Render for RepinReport {
+    fn json(&self) -> impl Serialize + '_ {
+        self
+    }
+
+    fn text(&self, out: &mut dyn Write) -> io::Result<()> {
+        let verb = if self.dry_run {
+            "would repin"
+        } else {
+            "repinned"
+        };
+        for r in &self.repinned {
+            writeln!(
+                out,
+                "{verb} {}: {} {} -> {}",
+                r.file,
+                r.package,
+                &r.old[..r.old.len().min(8)],
+                &r.new[..r.new.len().min(8)]
+            )?;
+        }
+        for k in &self.kept {
+            writeln!(out, "keep   {} (no local checkout of {})", k.name, k.url)?;
+        }
+        if let Some(lock) = &self.lock {
+            writeln!(out, "{verb} {lock}")?;
+        }
+        for file in &self.staged {
+            writeln!(out, "staged {file}")?;
+        }
+        if self.repinned.is_empty() {
+            writeln!(out, "repin: up to date")?;
+        }
+        Ok(())
+    }
+}
+
+/// The directories a patch file's entries point at.
+fn applied_paths(patch_text: &str) -> Vec<PathBuf> {
+    let Ok(doc) = patch_text.parse::<toml_edit::DocumentMut>() else {
+        return Vec::new();
+    };
+    let Some(sources) = doc.get("patch").and_then(|p| p.as_table_like()) else {
+        return Vec::new();
+    };
+    sources
+        .iter()
+        .filter_map(|(_, entries)| entries.as_table_like())
+        .flat_map(|entries| entries.iter())
+        .filter_map(|(_, entry)| entry.get("path")?.as_str().map(PathBuf::from))
+        .collect()
+}
+
+/// The manifests of the workspace: every member's, and the root's.
+fn workspace_manifests(no_deps_json: &str) -> Result<Vec<PathBuf>, Error> {
+    let bad = |detail: &str| Error::BadMetadata {
+        detail: detail.to_string(),
+    };
+    let meta: serde_json::Value =
+        serde_json::from_str(no_deps_json).map_err(|e| bad(&e.to_string()))?;
+    let mut found: BTreeSet<PathBuf> = meta["packages"]
+        .as_array()
+        .ok_or_else(|| bad("no packages array"))?
+        .iter()
+        .filter_map(|p| p["manifest_path"].as_str().map(PathBuf::from))
+        .collect();
+    if let Some(root) = meta["workspace_root"].as_str() {
+        let manifest = Path::new(root).join("Cargo.toml");
+        if manifest.is_file() {
+            found.insert(manifest);
+        }
+    }
+    Ok(found.into_iter().collect())
+}
+
 fn run_repin(args: &RepinArgs, format: Format) -> Result<(), Failure> {
-    let _ = (args, format);
-    Ok(())
+    let root = workspace_root()?;
+    let patch_file = root.join(".cargo").join(PATCH_FILE);
+    let meta = metadata(&["--no-deps"])?;
+    let deps = declared_git_deps(&meta.json).map_err(|e| Error::BadMetadata {
+        detail: e.to_string(),
+    })?;
+    let manifests = workspace_manifests(&meta.json)?;
+    let mut report = RepinReport {
+        dry_run: args.dry_run,
+        repinned: Vec::new(),
+        kept: Vec::new(),
+        warnings: Vec::new(),
+        lock: None,
+        staged: Vec::new(),
+    };
+    let applied = fs::read_to_string(&patch_file)
+        .map(|text| applied_paths(&text))
+        .unwrap_or_default();
+    let Resolved {
+        picks,
+        choices,
+        kept: _,
+        index: _,
+    } = resolve(
+        &deps,
+        &Request {
+            names: &args.names,
+            search: &args.search,
+            pick: &args.pick,
+            applied: &applied,
+            prompt: !args.stage && io::stdin().is_terminal(),
+            crates_pick_repos: true,
+        },
+    )?;
+    let ambiguous = ambiguous_lines(&choices, &picks);
+    if !ambiguous.is_empty() {
+        return Err(Error::AmbiguousCheckout { choices: ambiguous }.into());
+    }
+
+    // What each repository's chosen checkout is; refuse before any write.
+    let catalog = Catalog::en_us(&[EN_US]).map_err(|e| io("loading the messages", e))?;
+    let mut heads: BTreeMap<String, String> = BTreeMap::new();
+    let mut local: Vec<(String, PathBuf)> = Vec::new();
+    for (repo, choice) in &choices {
+        let Choice::Chosen(checkout) = choice else {
+            for dep in &repo.deps {
+                report.kept.push(kept(dep, "no-checkout", None));
+            }
+            continue;
+        };
+        let name = repo_name(&repo.url).unwrap_or_else(|| repo.url.clone());
+        let at = checkout.path.display().to_string();
+        let seen = repin::inspect(&checkout.path, &repo.url);
+        if let Some(problem) = seen.problems.first() {
+            return Err(match problem {
+                repin::Problem::Dirty => Error::DirtyCheckout {
+                    repo: name,
+                    path: at,
+                },
+                repin::Problem::Detached => Error::DetachedCheckout {
+                    repo: name,
+                    path: at,
+                },
+                repin::Problem::Diverged { upstream, tip } => Error::DivergedCheckout {
+                    repo: name,
+                    path: at,
+                    upstream: upstream.clone(),
+                    tip: tip.clone(),
+                },
+            }
+            .into());
+        }
+        let detail = match &seen.pushed {
+            repin::Pushed::Yes => None,
+            repin::Pushed::No { upstream, ahead } => {
+                Some(format!("{ahead} commit(s) ahead of {upstream}"))
+            }
+            repin::Pushed::Unknown => Some("no remote branch of it is known here".to_string()),
+        };
+        if let Some(detail) = detail {
+            let warning = Warning::UnpushedHead {
+                repo: name,
+                rev: seen.head.clone(),
+                detail,
+            };
+            report.warnings.push(WarningRow {
+                code: diagnostic::Diagnostic::code(&warning).to_string(),
+                message: catalog.message(&warning),
+            });
+        }
+        let key = canonical(&repo.url).unwrap_or_else(|| repo.url.clone());
+        heads.insert(key, seen.head);
+        local.push((repo.url.clone(), checkout.path.clone()));
+    }
+    for w in &report.warnings {
+        eprintln!("warning: {}", w.message);
+    }
+
+    // The new text of every manifest that pins one of them.
+    let mut edits: Vec<(PathBuf, Vec<u8>, String)> = Vec::new();
+    let mut packages: BTreeSet<String> = BTreeSet::new();
+    for manifest in &manifests {
+        let old = fs::read_to_string(manifest).map_err(|e| io("reading a manifest", e))?;
+        let (new, changes) = repin::rewrite_revs(&old, |url| heads.get(&canonical(url)?).cloned())
+            .map_err(|e| Error::BadCargoConfig {
+                detail: format!("{}: {e}", manifest.display()),
+            })?;
+        for c in changes {
+            packages.insert(c.package.clone());
+            report.repinned.push(RepinRow {
+                file: relative(&root, manifest),
+                package: c.package,
+                old: c.old,
+                new: c.new,
+            });
+        }
+        if new != old {
+            edits.push((manifest.clone(), old.into_bytes(), new));
+        }
+    }
+    if edits.is_empty() || args.dry_run {
+        return emit(format, &report);
+    }
+    let lock = update_pins(&root, &edits, &packages, &local)?;
+    report.lock = lock.map(|_| "Cargo.lock".to_string());
+    emit(format, &report)
+}
+
+/// `path` relative to `root`, for display.
+fn relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .display()
+        .to_string()
+}
+
+/// Write the new manifests and move Cargo.lock to them with `cargo update
+/// -p` for each repinned package, resolving a repository from its local
+/// checkout when it has commits its remote lacks. Everything is put back
+/// when cargo refuses. Returns the lock's new text when there is a lock.
+fn update_pins(
+    root: &Path,
+    edits: &[(PathBuf, Vec<u8>, String)],
+    packages: &BTreeSet<String>,
+    local: &[(String, PathBuf)],
+) -> Result<Option<Vec<u8>>, Error> {
+    let lock = root.join("Cargo.lock");
+    let lock_before = fs::read(&lock).ok();
+    let put_back = |why: Error| {
+        for (path, old, _) in edits {
+            let _ = fs::write(path, old);
+        }
+        let _ = restore(&lock, lock_before.as_deref());
+        why
+    };
+    for (path, _, new) in edits {
+        fs::write(path, new).map_err(|e| put_back(io("writing a manifest", e)))?;
+    }
+    if lock_before.is_none() {
+        return Ok(None);
+    }
+    let mut cmd = cargo();
+    cmd.current_dir(root).arg("update");
+    for name in packages {
+        cmd.args(["-p", name]);
+    }
+    // libgit2 ignores `insteadOf`; the git CLI honours it.
+    cmd.env("CARGO_NET_GIT_FETCH_WITH_CLI", "true");
+    let first: usize = std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    for (i, (url, path)) in local.iter().enumerate() {
+        cmd.env(
+            format!("GIT_CONFIG_KEY_{}", first + i),
+            format!("url.{}.insteadOf", path.display()),
+        );
+        cmd.env(format!("GIT_CONFIG_VALUE_{}", first + i), url);
+    }
+    cmd.env("GIT_CONFIG_COUNT", (first + local.len()).to_string());
+    let out = cmd
+        .output()
+        .map_err(|e| put_back(io("running cargo update", e)))?;
+    if !out.status.success() {
+        return Err(put_back(Error::RepinLockFailed {
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        }));
+    }
+    Ok(fs::read(&lock).ok())
 }
 
 // ---- apply: what to patch ----------------------------------------------------
