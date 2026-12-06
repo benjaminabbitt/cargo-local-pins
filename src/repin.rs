@@ -93,6 +93,51 @@ pub fn rewrite_revs(
     Ok((doc.to_string(), changes))
 }
 
+use std::path::Path;
+
+/// Why a dependency checkout cannot be pinned to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Problem {
+    /// Tracked files have uncommitted changes.
+    Dirty,
+    /// HEAD is not on a branch.
+    Detached,
+    /// HEAD and the remote's default branch each have commits the other lacks.
+    Diverged { upstream: String, tip: String },
+}
+
+/// Whether a checkout's HEAD is on its remote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pushed {
+    Yes,
+    /// Ahead of the remote's default branch by `ahead` commits.
+    No { upstream: String, ahead: usize },
+    /// No remote of the checkout is the dependency's, or its default branch
+    /// is not known here: nothing says HEAD is pushed.
+    Unknown,
+}
+
+/// What a dependency checkout is: the rev to pin, what forbids pinning it,
+/// and whether the remote has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inspection {
+    pub head: String,
+    pub problems: Vec<Problem>,
+    pub pushed: Pushed,
+}
+
+/// Look at the checkout at `path`, whose dependency is fetched from `url`.
+/// Reads only what git already has: nothing is fetched, so "pushed" is as of
+/// the last fetch.
+pub fn inspect(path: &Path, url: &str) -> Inspection {
+    let _ = (path, url);
+    Inspection {
+        head: String::new(),
+        problems: Vec::new(),
+        pushed: Pushed::Yes,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,5 +247,153 @@ mod tests {
     #[test]
     fn test_rewrite_unparsable_manifest_is_an_error() {
         assert!(rewrite_revs("[dependencies\n", to_new).is_err());
+    }
+
+    // ---- inspecting a checkout ------------------------------------------------
+
+    use std::fs;
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    fn commit(dir: &Path, file: &str) -> String {
+        fs::write(dir.join(file), file).unwrap();
+        git(dir, &["add", file]);
+        git(dir, &["commit", "-q", "-m", file]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// An upstream repo with one commit, and a clone of it.
+    fn pair() -> (TempDir, std::path::PathBuf, std::path::PathBuf, String) {
+        let tmp = TempDir::new().unwrap();
+        let up = tmp.path().join("up");
+        fs::create_dir(&up).unwrap();
+        git(&up, &["init", "-q", "-b", "main"]);
+        commit(&up, "a");
+        let url = format!("file://{}", up.display());
+        let co = tmp.path().join("co");
+        git(tmp.path(), &["clone", "-q", &url, co.to_str().unwrap()]);
+        (tmp, up, co, url)
+    }
+
+    #[test]
+    fn test_inspect_a_clean_pushed_checkout() {
+        let (_t, _, co, url) = pair();
+
+        let got = inspect(&co, &url);
+
+        assert_eq!(got.head, git(&co, &["rev-parse", "HEAD"]));
+        assert!(got.problems.is_empty(), "{got:?}");
+        assert_eq!(got.pushed, Pushed::Yes);
+    }
+
+    #[test]
+    fn test_inspect_edited_tracked_file_is_dirty_but_untracked_is_not() {
+        let (_t, _, co, url) = pair();
+        fs::write(co.join("untracked"), "x").unwrap();
+        assert!(inspect(&co, &url).problems.is_empty());
+
+        fs::write(co.join("a"), "changed").unwrap();
+
+        assert_eq!(inspect(&co, &url).problems, vec![Problem::Dirty]);
+    }
+
+    #[test]
+    fn test_inspect_detached_head() {
+        let (_t, _, co, url) = pair();
+        git(&co, &["checkout", "-q", "--detach"]);
+
+        assert_eq!(inspect(&co, &url).problems, vec![Problem::Detached]);
+    }
+
+    #[test]
+    fn test_inspect_unpushed_head_counts_the_commits_ahead() {
+        let (_t, _, co, url) = pair();
+        commit(&co, "b");
+        commit(&co, "c");
+
+        let got = inspect(&co, &url);
+
+        assert!(got.problems.is_empty(), "{got:?}");
+        assert_eq!(
+            got.pushed,
+            Pushed::No {
+                upstream: "origin/main".into(),
+                ahead: 2
+            }
+        );
+    }
+
+    #[test]
+    fn test_inspect_behind_the_remote_is_pushed() {
+        let (_t, up, co, url) = pair();
+        commit(&up, "b");
+        git(&co, &["fetch", "-q", "origin"]);
+
+        let got = inspect(&co, &url);
+
+        assert_eq!(got.head, git(&co, &["rev-parse", "HEAD"]));
+        assert!(got.problems.is_empty(), "{got:?}");
+        assert_eq!(got.pushed, Pushed::Yes);
+    }
+
+    #[test]
+    fn test_inspect_diverged_from_the_remote() {
+        let (_t, up, co, url) = pair();
+        let tip = commit(&up, "remote-side");
+        commit(&co, "local-side");
+        git(&co, &["fetch", "-q", "origin"]);
+
+        let got = inspect(&co, &url);
+
+        assert_eq!(
+            got.problems,
+            vec![Problem::Diverged {
+                upstream: "origin/main".into(),
+                tip
+            }]
+        );
+    }
+
+    #[test]
+    fn test_inspect_a_remote_that_is_not_the_dependencys_is_unknown() {
+        let (_t, _, co, _) = pair();
+
+        let got = inspect(&co, "https://github.com/o/elsewhere");
+
+        assert_eq!(got.pushed, Pushed::Unknown);
+    }
+
+    #[test]
+    fn test_inspect_finds_the_remote_by_url_whatever_its_name() {
+        let (_t, _, co, url) = pair();
+        git(&co, &["remote", "rename", "origin", "up.stream"]);
+        commit(&co, "b");
+
+        let got = inspect(&co, &url);
+
+        assert_eq!(
+            got.pushed,
+            Pushed::No {
+                upstream: "up.stream/main".into(),
+                ahead: 1
+            }
+        );
     }
 }
