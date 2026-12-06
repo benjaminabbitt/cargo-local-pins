@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 use crate::errmsg;
+use crate::gitremote::canonical;
 
 /// A package Cargo takes from a git source.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -119,10 +120,100 @@ pub struct Split {
 }
 
 /// The repositories among `moved` (canonical key to the rev repin moved it
-/// to) that `lock` holds at more than one rev.
+/// to) that `lock` holds at more than one rev. A lock that does not parse
+/// holds none.
 pub fn lock_splits(lock: &str, moved: &BTreeMap<String, String>) -> Vec<Split> {
-    let _ = (lock, moved);
-    Vec::new()
+    let Ok(doc) = lock.parse::<toml_edit::DocumentMut>() else {
+        return Vec::new();
+    };
+    let packages: Vec<LockedPackage> = doc
+        .get("package")
+        .and_then(|p| p.as_array_of_tables())
+        .into_iter()
+        .flatten()
+        .filter_map(LockedPackage::read)
+        .collect();
+    let mut revs: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for p in &packages {
+        if let Some((key, rev)) = p.git_rev()
+            && let Some((key, _)) = moved.get_key_value(&key)
+        {
+            revs.entry(key).or_default().insert(rev);
+        }
+    }
+    revs.into_iter()
+        .filter(|(_, seen)| seen.len() > 1)
+        .map(|(key, seen)| {
+            let new = moved[key].as_str();
+            let is_stale =
+                |p: &LockedPackage| p.git_rev().is_some_and(|(k, rev)| k == key && rev != new);
+            let stale: Vec<&LockedPackage> = packages.iter().filter(|p| is_stale(p)).collect();
+            let holders: BTreeSet<String> = packages
+                .iter()
+                .filter(|p| !is_stale(p))
+                .filter(|p| {
+                    p.dependencies
+                        .iter()
+                        .any(|d| stale.iter().any(|s| s.is_named_by(d)))
+                })
+                .map(|p| format!("{} {}", p.name, p.version))
+                .collect();
+            Split {
+                repo: key.to_string(),
+                revs: seen.into_iter().map(str::to_string).collect(),
+                holders: holders.into_iter().collect(),
+            }
+        })
+        .collect()
+}
+
+/// One `[[package]]` of a lock.
+struct LockedPackage {
+    name: String,
+    version: String,
+    source: Option<String>,
+    dependencies: Vec<String>,
+}
+
+impl LockedPackage {
+    fn read(table: &toml_edit::Table) -> Option<Self> {
+        Some(Self {
+            name: table.get("name")?.as_str()?.to_string(),
+            version: table.get("version")?.as_str()?.to_string(),
+            source: table
+                .get("source")
+                .and_then(|s| s.as_str())
+                .map(String::from),
+            dependencies: table
+                .get("dependencies")
+                .and_then(|d| d.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|d| d.as_str().map(String::from))
+                .collect(),
+        })
+    }
+
+    /// The canonical repository key and the locked rev, for a git source.
+    fn git_rev(&self) -> Option<(String, &str)> {
+        let source = self.source.as_deref()?.strip_prefix("git+")?;
+        let (url, rev) = source.split_once('#')?;
+        Some((canonical(url)?, rev))
+    }
+
+    /// Whether a lock dependency entry (`name`, `name version` or
+    /// `name version (source)`) is this package.
+    fn is_named_by(&self, entry: &str) -> bool {
+        let mut parts = entry.splitn(3, ' ');
+        let name = parts.next().unwrap_or_default();
+        let version = parts.next();
+        let source = parts
+            .next()
+            .map(|s| s.trim_start_matches('(').trim_end_matches(')'));
+        name == self.name
+            && version.is_none_or(|v| v == self.version)
+            && source.is_none_or(|s| Some(s) == self.source.as_deref())
+    }
 }
 
 #[cfg(test)]
