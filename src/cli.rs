@@ -756,7 +756,7 @@ fn run_repin(args: &RepinArgs, format: Format) -> Result<(), Failure> {
     if edits.is_empty() || args.dry_run {
         return emit(format, &report);
     }
-    let lock = update_pins(&root, &edits, &packages, &local)?;
+    let lock = update_pins(&root, &patch_file, &edits, &packages, &local)?;
     report.lock = lock.map(|_| "Cargo.lock".to_string());
     if args.stage {
         let mut files: Vec<String> = edits.iter().map(|(p, _, _)| relative(&root, p)).collect();
@@ -810,19 +810,35 @@ fn relative(root: &Path, path: &Path) -> String {
 /// -p` for each repinned package, resolving a repository from its local
 /// checkout when it has commits its remote lacks. Everything is put back
 /// when cargo refuses. Returns the lock's new text when there is a lock.
+///
+/// With local pins applied the lock must come out unpatched: the update runs
+/// from the lock saved before the patch (`apply` keeps it for `clear`) with
+/// the patch file taken away for the duration, so cargo resolves the pins and
+/// not the checkouts. The patch file then goes back, and the saved lock
+/// becomes the new unpatched one, so `clear` restores a lock that matches
+/// the repinned manifests. The working lock is left unpatched; the next
+/// cargo run, or `apply`, patches it again.
 fn update_pins(
     root: &Path,
+    patch_file: &Path,
     edits: &[(PathBuf, Vec<u8>, String)],
     packages: &BTreeSet<String>,
     local: &[(String, PathBuf)],
 ) -> Result<Option<Vec<u8>>, Error> {
     let lock = root.join("Cargo.lock");
     let lock_before = fs::read(&lock).ok();
+    let patch_before = fs::read(patch_file).ok();
+    let saved = saved_lock_path(root).filter(|_| patch_before.is_some());
+    let saved_before = saved.as_ref().and_then(|p| fs::read(p).ok());
     let put_back = |why: Error| {
         for (path, old, _) in edits {
             let _ = fs::write(path, old);
         }
         let _ = restore(&lock, lock_before.as_deref());
+        let _ = restore(patch_file, patch_before.as_deref());
+        if let Some(saved) = &saved {
+            let _ = restore(saved, saved_before.as_deref());
+        }
         why
     };
     for (path, _, new) in edits {
@@ -830,6 +846,12 @@ fn update_pins(
     }
     if lock_before.is_none() {
         return Ok(None);
+    }
+    if patch_before.is_some() {
+        if let Some(unpatched) = &saved_before {
+            fs::write(&lock, unpatched).map_err(|e| put_back(io("writing Cargo.lock", e)))?;
+        }
+        fs::remove_file(patch_file).map_err(|e| put_back(io("setting the patch file aside", e)))?;
     }
     let mut cmd = cargo();
     cmd.current_dir(root).arg("update");
@@ -858,7 +880,14 @@ fn update_pins(
             detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
         }));
     }
-    Ok(fs::read(&lock).ok())
+    let new_lock = fs::read(&lock).ok();
+    if let Some(patch) = &patch_before {
+        fs::write(patch_file, patch).map_err(|e| io("putting the patch file back", e))?;
+    }
+    if let (Some(saved), Some(new_lock), true) = (&saved, &new_lock, saved_before.is_some()) {
+        fs::write(saved, new_lock).map_err(|e| io("saving Cargo.lock", e))?;
+    }
+    Ok(new_lock)
 }
 
 // ---- apply: what to patch ----------------------------------------------------

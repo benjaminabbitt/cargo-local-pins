@@ -434,7 +434,7 @@ fn test_repin_with_local_pins_applied_commits_an_unpatched_lock_at_the_new_rev()
     assert!(staged.contains(&format!("#{head}")), "{staged}");
     assert!(staged.contains("source = \"git+"), "unpatched: {staged}");
     assert_eq!(
-        f.read("Cargo.lock"),
+        f.read("Cargo.lock").trim_end(),
         staged,
         "the working lock is the staged one"
     );
