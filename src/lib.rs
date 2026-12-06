@@ -18,6 +18,7 @@ pub mod guard;
 pub mod locate;
 pub mod logmsg;
 pub mod render;
+pub mod repin;
 pub mod scan;
 pub mod select;
 
