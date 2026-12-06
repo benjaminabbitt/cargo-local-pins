@@ -391,19 +391,34 @@ fn patched(text: &str) -> Vec<GitDep> {
 
 // ---- search path -----------------------------------------------------------
 
+/// Where the home config is, and what it says (the defaults when there is
+/// no file).
+fn home_config() -> Result<(PathBuf, config::HomeConfig), Error> {
+    let home = config::real_home();
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    let path = config::config_path(&home, xdg.as_deref());
+    let fs = host_fs()?;
+    let loaded = config::load(&fs, &path).map_err(bad_config)?;
+    Ok((path, loaded.map(|o| o.object).unwrap_or_default()))
+}
+
+fn bad_config(e: config::ConfigError) -> Error {
+    Error::BadConfig {
+        detail: e.to_string(),
+    }
+}
+
+/// The real filesystem, through the family's seam.
+fn host_fs() -> Result<file_system::Os, Error> {
+    let cwd = std::env::current_dir().map_err(|e| io("reading the current directory", e))?;
+    file_system::Os::new(os::host(), &cwd).map_err(|e| io("opening the filesystem", e))
+}
+
 fn search_paths(args: &SearchArgs) -> Result<Vec<PathBuf>, Error> {
     if !args.search_paths.is_empty() {
         return Ok(args.search_paths.clone());
     }
-    let home = config::real_home();
-    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-    let path = config::config_path(&home, xdg.as_deref());
-    let text = fs::read_to_string(&path).ok();
-    config::parse(text.as_deref(), &home)
-        .map(|c| c.search_paths)
-        .map_err(|e| Error::BadConfig {
-            detail: e.to_string(),
-        })
+    Ok(home_config()?.1.search_paths(&config::real_home()))
 }
 
 // ---- scan ------------------------------------------------------------------
