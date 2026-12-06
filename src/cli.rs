@@ -88,6 +88,8 @@ enum Cmd {
     },
     /// Remove the generated patch file and restore Cargo.lock
     Clear,
+    /// Move each pinned `rev` (every manifest, and Cargo.lock) to the HEAD of a local checkout
+    Repin(RepinArgs),
     /// Refuse a staged or committed Cargo.lock that a patch rewrote (exit 48)
     Check,
     /// Run as a hook: `pre-tool` reads a PreToolUse payload on stdin and
@@ -113,6 +115,24 @@ struct SearchArgs {
     /// Directory to search for checkouts (repeatable; replaces the configured search path)
     #[arg(long = "search-path", value_name = "DIR")]
     search_paths: Vec<PathBuf>,
+}
+
+#[derive(Args)]
+struct RepinArgs {
+    /// Repin only these: a repository (its URL's last segment) or a crate (default: all)
+    #[arg(value_name = "NAME")]
+    names: Vec<String>,
+    #[command(flatten)]
+    search: SearchArgs,
+    /// Choose among checkouts: LABEL, or REPO=LABEL / CRATE=LABEL (repeatable)
+    #[arg(long, value_name = "[KEY=]LABEL")]
+    pick: Vec<String>,
+    /// `git add` exactly the files repin changed, and never prompt (the pre-commit form)
+    #[arg(long)]
+    stage: bool,
+    /// Print what would change and change nothing
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Args)]
@@ -216,6 +236,7 @@ fn run(cli: Cli, default_format: Format) -> Result<(), (Failure, Format)> {
         )),
         Some(Cmd::Scan { search }) => with_format(run_scan(&search, format)),
         Some(Cmd::Clear) => with_format(run_clear(format)),
+        Some(Cmd::Repin(args)) => with_format(run_repin(&args, format)),
         Some(Cmd::Check) => with_format(run_check(format)),
         Some(Cmd::Hook {
             event: HookEvent::PreTool,
@@ -505,6 +526,13 @@ fn saved_lock_path(root: &Path) -> Option<PathBuf> {
             .join(prefix)
             .join("Cargo.lock"),
     )
+}
+
+// ---- repin -------------------------------------------------------------------
+
+fn run_repin(args: &RepinArgs, format: Format) -> Result<(), Failure> {
+    let _ = (args, format);
+    Ok(())
 }
 
 // ---- apply: what to patch ----------------------------------------------------

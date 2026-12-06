@@ -1,0 +1,326 @@
+//! `cargo local-pins repin`: the real binary against real git repos.
+//!
+//! Each test builds, in a temp dir:
+//!   upstream/        a committed repo holding crate `dep`
+//!   search/dev/dep   a clone of it, the checkout repin pins to
+//!   consumer/        a committed crate pinning upstream's first commit, with a lock
+
+mod common;
+
+use assert_cmd::Command;
+use common::{clone, consumer, git, local_commit, upstream};
+use local_pins::errmsg;
+use std::fs;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+
+struct Fx {
+    tmp: TempDir,
+    url: String,
+    first: String,
+    upstream: PathBuf,
+    checkout: PathBuf,
+    consumer: PathBuf,
+}
+
+impl Fx {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let (up, url, first) = upstream(&tmp.path().join("upstream"), "dep");
+        let checkout = clone(&url, &tmp.path().join("search/dev/dep"));
+        let consumer = consumer(&tmp.path().join("consumer"), "dep", &url, &first);
+        let f = Fx {
+            tmp,
+            url,
+            first,
+            upstream: up,
+            checkout,
+            consumer,
+        };
+        fs::write(f.consumer.join(".gitignore"), "target\n").unwrap();
+        f.cargo(&["generate-lockfile"]);
+        git(&f.consumer, &["add", "-A"]);
+        git(&f.consumer, &["commit", "-q", "-m", "consumer"]);
+        f
+    }
+
+    fn cargo(&self, args: &[&str]) {
+        let out = std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".into()))
+            .args(args)
+            .current_dir(&self.consumer)
+            .env("CARGO_HOME", self.tmp.path().join("cargo-home"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "cargo {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A new commit upstream, fast-forwarded into the checkout: pushed.
+    fn advance_pushed(&self) -> String {
+        fs::write(self.upstream.join("NEWS"), "pushed\n").unwrap();
+        git(&self.upstream, &["add", "NEWS"]);
+        git(&self.upstream, &["commit", "-q", "-m", "news"]);
+        git(&self.checkout, &["pull", "-q", "--ff-only"]);
+        git(&self.checkout, &["rev-parse", "HEAD"])
+    }
+
+    /// A new commit only the checkout has: unpushed.
+    fn advance_unpushed(&self) -> String {
+        local_commit(&self.checkout)
+    }
+
+    fn search(&self) -> PathBuf {
+        self.tmp.path().join("search")
+    }
+
+    fn cmd_in(&self, dir: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::cargo_bin("cargo-local-pins").unwrap();
+        cmd.args(["local-pins", "--format", "text"])
+            .args(args)
+            .current_dir(dir)
+            .env("XDG_CONFIG_HOME", self.tmp.path().join("xdg"))
+            .env("CARGO_HOME", self.tmp.path().join("cargo-home"))
+            .env_remove("RUST_LOG");
+        cmd
+    }
+
+    /// `cargo local-pins repin <args> --search-path search/` in the consumer.
+    fn repin(&self, args: &[&str]) -> assert_cmd::assert::Assert {
+        let search = self.search();
+        let mut all = vec!["repin"];
+        all.extend_from_slice(args);
+        all.extend(["--search-path", search.to_str().unwrap()]);
+        self.cmd_in(&self.consumer, &all).assert()
+    }
+
+    fn read(&self, rel: &str) -> String {
+        fs::read_to_string(self.consumer.join(rel)).unwrap()
+    }
+}
+
+fn stderr_of(a: assert_cmd::assert::Assert) -> String {
+    String::from_utf8(a.get_output().stderr.clone()).unwrap()
+}
+
+// ---- moving the pins ---------------------------------------------------------
+
+#[test]
+fn test_repin_moves_the_manifest_rev_and_the_lock_to_the_checkouts_head() {
+    let f = Fx::new();
+    let head = f.advance_pushed();
+    assert!(f.read("Cargo.toml").contains(&f.first));
+
+    f.repin(&[]).success();
+
+    let manifest = f.read("Cargo.toml");
+    assert!(manifest.contains(&head), "{manifest}");
+    assert!(!manifest.contains(&f.first), "{manifest}");
+    let lock = f.read("Cargo.lock");
+    assert!(lock.contains(&format!("#{head}")), "{lock}");
+    assert!(!lock.contains(&f.first), "{lock}");
+}
+
+#[test]
+fn test_repin_moves_every_manifest_of_the_workspace_that_pins_it() {
+    let f = Fx::new();
+    let c = &f.consumer;
+    fs::create_dir_all(c.join("member/src")).unwrap();
+    fs::write(c.join("member/src/lib.rs"), "").unwrap();
+    fs::write(
+        c.join("member/Cargo.toml"),
+        format!(
+            "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\ndep = {{ git = \"{}\", rev = \"{}\" }}\n",
+            f.url, f.first
+        ),
+    )
+    .unwrap();
+    let root = f.read("Cargo.toml");
+    fs::write(
+        c.join("Cargo.toml"),
+        format!("[workspace]\nmembers = [\"member\"]\n\n{root}"),
+    )
+    .unwrap();
+    f.cargo(&["generate-lockfile"]);
+    let head = f.advance_pushed();
+
+    f.repin(&[]).success();
+
+    for manifest in ["Cargo.toml", "member/Cargo.toml"] {
+        let text = f.read(manifest);
+        assert!(
+            text.contains(&head) && !text.contains(&f.first),
+            "{manifest}: {text}"
+        );
+    }
+    assert!(!f.read("Cargo.lock").contains(&f.first));
+}
+
+#[test]
+fn test_repin_when_already_at_head_changes_nothing() {
+    let f = Fx::new();
+    let before = (f.read("Cargo.toml"), f.read("Cargo.lock"));
+
+    f.repin(&[])
+        .success()
+        .stdout(predicates::str::contains("up to date"));
+
+    assert_eq!(before, (f.read("Cargo.toml"), f.read("Cargo.lock")));
+}
+
+#[test]
+fn test_repin_dry_run_writes_nothing() {
+    let f = Fx::new();
+    let head = f.advance_pushed();
+    let before = (f.read("Cargo.toml"), f.read("Cargo.lock"));
+
+    f.repin(&["--dry-run"])
+        .success()
+        .stdout(predicates::str::contains(&head[..8]));
+
+    assert_eq!(before, (f.read("Cargo.toml"), f.read("Cargo.lock")));
+}
+
+#[test]
+fn test_repin_leaves_a_dependency_with_no_checkout_alone() {
+    let f = Fx::new();
+    fs::remove_dir_all(f.checkout.parent().unwrap()).unwrap();
+    f.advance_pushed_upstream_only();
+
+    f.repin(&[])
+        .success()
+        .stdout(predicates::str::contains("no local checkout"));
+
+    assert!(f.read("Cargo.toml").contains(&f.first));
+}
+
+impl Fx {
+    fn advance_pushed_upstream_only(&self) {
+        fs::write(self.upstream.join("NEWS"), "x\n").unwrap();
+        git(&self.upstream, &["add", "NEWS"]);
+        git(&self.upstream, &["commit", "-q", "-m", "news"]);
+    }
+}
+
+#[test]
+fn test_repin_names_filter_like_apply_and_unknown_names_are_refused() {
+    let f = Fx::new();
+    let head = f.advance_pushed();
+
+    let stderr = stderr_of(f.repin(&["nonesuch"]).code(48));
+    assert!(stderr.contains(errmsg::UNKNOWN_SELECTION), "{stderr}");
+    assert!(f.read("Cargo.toml").contains(&f.first));
+
+    f.repin(&["upstream"]).success();
+    assert!(f.read("Cargo.toml").contains(&head));
+}
+
+// ---- refused checkouts -------------------------------------------------------
+
+#[test]
+fn test_repin_refuses_a_dirty_checkout_by_code_and_writes_nothing() {
+    let f = Fx::new();
+    f.advance_pushed();
+    fs::write(f.checkout.join("src/lib.rs"), "pub fn changed() {}\n").unwrap();
+    let before = (f.read("Cargo.toml"), f.read("Cargo.lock"));
+
+    let stderr = stderr_of(f.repin(&[]).code(48));
+
+    assert!(
+        stderr.contains("local-pins-dirty-checkout") || stderr.contains(errmsg::DIRTY_CHECKOUT),
+        "{stderr}"
+    );
+    assert_eq!(before, (f.read("Cargo.toml"), f.read("Cargo.lock")));
+}
+
+#[test]
+fn test_repin_refuses_a_detached_checkout_by_code() {
+    let f = Fx::new();
+    f.advance_pushed();
+    git(&f.checkout, &["checkout", "-q", "--detach"]);
+
+    let stderr = stderr_of(f.repin(&[]).code(48));
+
+    assert!(stderr.contains(errmsg::DETACHED_CHECKOUT), "{stderr}");
+    assert!(f.read("Cargo.toml").contains(&f.first));
+}
+
+#[test]
+fn test_repin_refuses_a_checkout_diverged_from_its_remote_by_code() {
+    let f = Fx::new();
+    f.advance_pushed_upstream_only();
+    f.advance_unpushed();
+    git(&f.checkout, &["fetch", "-q", "origin"]);
+
+    let stderr = stderr_of(f.repin(&[]).code(48));
+
+    assert!(stderr.contains(errmsg::DIVERGED_CHECKOUT), "{stderr}");
+    assert!(f.read("Cargo.toml").contains(&f.first));
+}
+
+// ---- an unpushed head --------------------------------------------------------
+
+#[test]
+fn test_repin_pins_an_unpushed_head_and_warns_naming_the_repo_and_rev() {
+    let f = Fx::new();
+    let head = f.advance_unpushed();
+
+    let stderr = stderr_of(f.repin(&[]).success());
+
+    assert!(stderr.contains(errmsg::UNPUSHED_HEAD), "{stderr}");
+    assert!(
+        stderr.contains("upstream") && stderr.contains(&head),
+        "{stderr}"
+    );
+    assert!(f.read("Cargo.toml").contains(&head));
+    assert!(
+        f.read("Cargo.lock").contains(&format!("#{head}")),
+        "the lock resolves from the local checkout:\n{}",
+        f.read("Cargo.lock")
+    );
+}
+
+#[test]
+fn test_repin_json_names_the_warning_code() {
+    let f = Fx::new();
+    f.advance_unpushed();
+    let search = f.search();
+
+    let out = f
+        .cmd_in(
+            &f.consumer,
+            &[
+                "repin",
+                "--search-path",
+                search.to_str().unwrap(),
+                "--format",
+                "json",
+            ],
+        )
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["warnings"][0]["code"], "local-pins-unpushed-head", "{v}");
+}
+
+// ---- several checkouts -------------------------------------------------------
+
+#[test]
+fn test_repin_ambiguity_off_a_terminal_is_refused_and_pick_chooses() {
+    let f = Fx::new();
+    clone(&f.url, &f.tmp.path().join("search/wt/dep"));
+    let head = f.advance_pushed();
+
+    let stderr = stderr_of(f.repin(&[]).code(48));
+    assert!(stderr.contains(errmsg::AMBIGUOUS_CHECKOUT), "{stderr}");
+
+    f.repin(&["--pick", "dev/dep"]).success();
+    assert!(f.read("Cargo.toml").contains(&head));
+}
