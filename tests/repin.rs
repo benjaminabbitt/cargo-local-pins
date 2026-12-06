@@ -324,3 +324,62 @@ fn test_repin_ambiguity_off_a_terminal_is_refused_and_pick_chooses() {
     f.repin(&["--pick", "dev/dep"]).success();
     assert!(f.read("Cargo.toml").contains(&head));
 }
+
+// ---- --stage -----------------------------------------------------------------
+
+impl Fx {
+    fn staged(&self) -> Vec<String> {
+        git(&self.consumer, &["diff", "--cached", "--name-only"])
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+#[test]
+fn test_repin_stage_adds_exactly_the_files_it_changed() {
+    let f = Fx::new();
+    f.advance_pushed();
+    fs::write(f.consumer.join("src/main.rs"), "fn main() { /* wip */ }\n").unwrap();
+    fs::write(f.consumer.join("notes.txt"), "untracked\n").unwrap();
+
+    f.repin(&["--stage"]).success();
+
+    assert_eq!(f.staged(), ["Cargo.lock", "Cargo.toml"]);
+    let unstaged = git(&f.consumer, &["diff", "--name-only"]);
+    assert_eq!(unstaged, "src/main.rs", "the unrelated edit stays unstaged");
+}
+
+#[test]
+fn test_repin_without_stage_stages_nothing() {
+    let f = Fx::new();
+    f.advance_pushed();
+
+    f.repin(&[]).success();
+
+    assert!(f.staged().is_empty());
+}
+
+#[test]
+fn test_repin_stage_when_up_to_date_stages_nothing() {
+    let f = Fx::new();
+
+    f.repin(&["--stage"]).success();
+
+    assert!(f.staged().is_empty());
+}
+
+#[test]
+fn test_repin_stage_skips_an_untracked_lock_and_stages_the_manifest() {
+    let f = Fx::new();
+    git(&f.consumer, &["rm", "-q", "--cached", "Cargo.lock"]);
+    git(&f.consumer, &["commit", "-q", "-m", "untrack the lock"]);
+    fs::write(f.consumer.join(".gitignore"), "target\nCargo.lock\n").unwrap();
+    git(&f.consumer, &["add", ".gitignore"]);
+    git(&f.consumer, &["commit", "-q", "-m", "ignore the lock"]);
+    f.advance_pushed();
+
+    f.repin(&["--stage"]).success();
+
+    assert_eq!(f.staged(), ["Cargo.toml"]);
+}
