@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use clap::{Args, Parser, Subcommand};
-use cli_support::{Failure, ReportText, report_failure};
+use cli_support::{Failure, Said, Voice};
 use companion::{Asked, Version};
 use exit_code::Exit;
 use presentation::{Catalog, Format, Render, render};
@@ -193,19 +193,15 @@ pub fn main(mode: Mode) -> ExitCode {
     };
     let stdout_is_terminal = io::stdout().is_terminal();
     let default_format = Format::choose(false, None, stdout_is_terminal);
-    let catalog = Catalog::en_us(&[EN_US, companion::EN_US]).expect("the catalogs load");
+    let catalog =
+        Catalog::en_us(&[EN_US, companion::EN_US, cli_support::EN_US]).expect("the catalogs load");
     let result = run(cli, default_format);
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err((failure, format)) => {
-            let _ = report_failure(
-                PROGRAM,
-                format,
-                ReportText::Prefixed,
-                &catalog,
-                &*failure.cause,
-                &mut io::stderr(),
-            );
+            let voice = Voice::new(PROGRAM, format, &catalog);
+            let _ = voice.say(Said::Failure(&failure), &mut io::stderr());
+            let _ = voice.close(&mut io::stdout());
             failure.exit.process(false)
         }
     }
@@ -301,11 +297,7 @@ fn run_pre_tool() {
 
 /// A usage error: refused.
 fn refused(cause: impl coded_diagnostic::Diagnostic + 'static) -> Failure {
-    Failure {
-        cause: Box::new(cause),
-        exit: Exit::REFUSED,
-        refusals: Vec::new(),
-    }
+    Failure::new(cause, Exit::REFUSED)
 }
 
 fn emit(format: Format, view: &impl Render) -> Result<(), Failure> {

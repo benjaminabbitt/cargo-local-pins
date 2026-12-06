@@ -154,11 +154,12 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cli-support"
 version = "0.2.0"
-source = "git+https://github.com/benjaminabbitt/rust-support?rev=232b80c3c2a47c873832c3fc4be4d09b52c4706d#232b80c3c2a47c873832c3fc4be4d09b52c4706d"
+source = "git+https://github.com/benjaminabbitt/rust-support?rev=e9b61807813fc545c37a604cf66aa8b5358a9252#e9b61807813fc545c37a604cf66aa8b5358a9252"
 dependencies = [
  "clap",
  "coded-diagnostic",
  "exit-code",
+ "occurrence",
  "presentation",
  "serde",
 ]
@@ -166,7 +167,7 @@ dependencies = [
 [[package]]
 name = "coded-diagnostic"
 version = "0.1.0"
-source = "git+https://github.com/benjaminabbitt/rust-support?rev=232b80c3c2a47c873832c3fc4be4d09b52c4706d#232b80c3c2a47c873832c3fc4be4d09b52c4706d"
+source = "git+https://github.com/benjaminabbitt/rust-support?rev=e9b61807813fc545c37a604cf66aa8b5358a9252#e9b61807813fc545c37a604cf66aa8b5358a9252"
 dependencies = [
  "tagma-core",
 ]
@@ -180,7 +181,7 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 [[package]]
 name = "companion"
 version = "0.1.0"
-source = "git+https://github.com/benjaminabbitt/rust-support?rev=232b80c3c2a47c873832c3fc4be4d09b52c4706d#232b80c3c2a47c873832c3fc4be4d09b52c4706d"
+source = "git+https://github.com/benjaminabbitt/rust-support?rev=e9b61807813fc545c37a604cf66aa8b5358a9252#e9b61807813fc545c37a604cf66aa8b5358a9252"
 dependencies = [
  "coded-diagnostic",
  "exit-code",
@@ -232,7 +233,7 @@ dependencies = [
 [[package]]
 name = "doc-path"
 version = "0.1.0"
-source = "git+https://github.com/benjaminabbitt/rust-support?rev=232b80c3c2a47c873832c3fc4be4d09b52c4706d#232b80c3c2a47c873832c3fc4be4d09b52c4706d"
+source = "git+https://github.com/benjaminabbitt/rust-support?rev=e9b61807813fc545c37a604cf66aa8b5358a9252#e9b61807813fc545c37a604cf66aa8b5358a9252"
 dependencies = [
  "coded-diagnostic",
 ]
@@ -262,7 +263,7 @@ dependencies = [
 [[package]]
 name = "exit-code"
 version = "0.2.0"
-source = "git+https://github.com/benjaminabbitt/rust-support?rev=232b80c3c2a47c873832c3fc4be4d09b52c4706d#232b80c3c2a47c873832c3fc4be4d09b52c4706d"
+source = "git+https://github.com/benjaminabbitt/rust-support?rev=e9b61807813fc545c37a604cf66aa8b5358a9252#e9b61807813fc545c37a604cf66aa8b5358a9252"
 
 [[package]]
 name = "fastrand"
@@ -273,7 +274,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 [[package]]
 name = "file-system"
 version = "0.1.0"
-source = "git+https://github.com/benjaminabbitt/rust-support?rev=232b80c3c2a47c873832c3fc4be4d09b52c4706d#232b80c3c2a47c873832c3fc4be4d09b52c4706d"
+source = "git+https://github.com/benjaminabbitt/rust-support?rev=e9b61807813fc545c37a604cf66aa8b5358a9252#e9b61807813fc545c37a604cf66aa8b5358a9252"
 dependencies = [
  "coded-diagnostic",
  "os",
@@ -322,6 +323,11 @@ checksum = "2a530c4694a6a8d528794ee9bbd8ba0122e779629ac908d15ad5a7ae7763a33d"
 dependencies = [
  "thiserror 1.0.69",
 ]
+
+[[package]]
+name = "fnv-hash"
+version = "0.1.0"
+source = "git+https://github.com/benjaminabbitt/rust-support?rev=e9b61807813fc545c37a604cf66aa8b5358a9252#e9b61807813fc545c37a604cf66aa8b5358a9252"
 
 [[package]]
 name = "fs4"
@@ -438,6 +444,8 @@ dependencies = [
  "exit-code",
  "file-system",
  "nix 0.32.0",
+ "ply",
+ "ply-macros",
  "predicates",
  "presentation",
  "semver",
@@ -536,6 +544,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "occurrence"
+version = "0.1.0"
+source = "git+https://github.com/benjaminabbitt/rust-support?rev=e9b61807813fc545c37a604cf66aa8b5358a9252#e9b61807813fc545c37a604cf66aa8b5358a9252"
+dependencies = [
+ "coded-diagnostic",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -550,7 +566,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "os"
 version = "0.1.0"
-source = "git+https://github.com/benjaminabbitt/rust-support?rev=232b80c3c2a47c873832c3fc4be4d09b52c4706d#232b80c3c2a47c873832c3fc4be4d09b52c4706d"
+source = "git+https://github.com/benjaminabbitt/rust-support?rev=e9b61807813fc545c37a604cf66aa8b5358a9252#e9b61807813fc545c37a604cf66aa8b5358a9252"
 dependencies = [
  "fs4",
  "junction",
@@ -567,6 +583,29 @@ name = "pin-project-lite"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+
+[[package]]
+name = "ply"
+version = "0.1.0"
+source = "git+https://github.com/benjaminabbitt/rust-support?rev=e9b61807813fc545c37a604cf66aa8b5358a9252#e9b61807813fc545c37a604cf66aa8b5358a9252"
+dependencies = [
+ "coded-diagnostic",
+ "doc-path",
+ "ply-macros",
+ "serde",
+ "tidemark-files",
+]
+
+[[package]]
+name = "ply-macros"
+version = "0.1.0"
+source = "git+https://github.com/benjaminabbitt/rust-support?rev=e9b61807813fc545c37a604cf66aa8b5358a9252#e9b61807813fc545c37a604cf66aa8b5358a9252"
+dependencies = [
+ "doc-path",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "predicates"
@@ -601,13 +640,16 @@ dependencies = [
 [[package]]
 name = "presentation"
 version = "0.1.0"
-source = "git+https://github.com/benjaminabbitt/rust-support?rev=232b80c3c2a47c873832c3fc4be4d09b52c4706d#232b80c3c2a47c873832c3fc4be4d09b52c4706d"
+source = "git+https://github.com/benjaminabbitt/rust-support?rev=e9b61807813fc545c37a604cf66aa8b5358a9252#e9b61807813fc545c37a604cf66aa8b5358a9252"
 dependencies = [
  "coded-diagnostic",
  "fluent-bundle",
  "fluent-langneg",
+ "fnv-hash",
+ "occurrence",
  "serde",
  "serde_json",
+ "tidemark",
  "unic-langid",
  "unicode-width",
 ]
@@ -924,7 +966,7 @@ dependencies = [
 [[package]]
 name = "tidemark"
 version = "0.1.0"
-source = "git+https://github.com/benjaminabbitt/rust-support?rev=232b80c3c2a47c873832c3fc4be4d09b52c4706d#232b80c3c2a47c873832c3fc4be4d09b52c4706d"
+source = "git+https://github.com/benjaminabbitt/rust-support?rev=e9b61807813fc545c37a604cf66aa8b5358a9252#e9b61807813fc545c37a604cf66aa8b5358a9252"
 dependencies = [
  "coded-diagnostic",
 ]
@@ -932,7 +974,7 @@ dependencies = [
 [[package]]
 name = "tidemark-files"
 version = "0.1.0"
-source = "git+https://github.com/benjaminabbitt/rust-support?rev=232b80c3c2a47c873832c3fc4be4d09b52c4706d#232b80c3c2a47c873832c3fc4be4d09b52c4706d"
+source = "git+https://github.com/benjaminabbitt/rust-support?rev=e9b61807813fc545c37a604cf66aa8b5358a9252#e9b61807813fc545c37a604cf66aa8b5358a9252"
 dependencies = [
  "coded-diagnostic",
  "doc-path",
@@ -945,7 +987,7 @@ dependencies = [
 [[package]]
 name = "tidemark-toml"
 version = "0.1.0"
-source = "git+https://github.com/benjaminabbitt/rust-support?rev=232b80c3c2a47c873832c3fc4be4d09b52c4706d#232b80c3c2a47c873832c3fc4be4d09b52c4706d"
+source = "git+https://github.com/benjaminabbitt/rust-support?rev=e9b61807813fc545c37a604cf66aa8b5358a9252#e9b61807813fc545c37a604cf66aa8b5358a9252"
 dependencies = [
  "doc-path",
  "serde",

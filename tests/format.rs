@@ -132,14 +132,17 @@ fn test_unknown_format_is_refused() {
 // ---- failures ------------------------------------------------------------
 
 #[test]
-fn test_ambiguity_off_a_terminal_is_a_json_envelope_and_refused() {
+fn test_ambiguity_off_a_terminal_is_a_json_failure_document_and_refused() {
     let f = Fx::new(&["dev/dep", "wt/dep"]);
 
-    let out = f.run(&["--yes"]).code(48).get_output().stderr.clone();
+    let out = f.run(&["--yes"]).code(48).get_output().stdout.clone();
 
     let v = json(&out);
-    assert_eq!(v["code"], "local-pins-ambiguous-checkout");
-    assert!(v["message"].as_str().unwrap().contains("--pick"), "{v}");
+    assert_eq!(v["error"]["code"], "local-pins-ambiguous-checkout");
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("--pick"),
+        "{v}"
+    );
     let text = v.to_string();
     assert!(text.contains("dev/dep") && text.contains("wt/dep"), "{v}");
 }
@@ -167,9 +170,9 @@ fn test_unused_patch_is_a_failure_exit() {
         .replace("0.1.0", "0.2.0");
     std::fs::write(&dep, text).unwrap();
 
-    let out = f.run(&["--yes"]).code(32).get_output().stderr.clone();
+    let out = f.run(&["--yes"]).code(32).get_output().stdout.clone();
 
-    assert_eq!(json(&out)["code"], "local-pins-patch-not-used");
+    assert_eq!(json(&out)["error"]["code"], "local-pins-patch-not-used");
 }
 
 // ---- scan ----------------------------------------------------------------
@@ -308,10 +311,10 @@ fn test_companion_program_refuses_loadout_in_json() {
         .assert()
         .code(48)
         .get_output()
-        .stderr
+        .stdout
         .clone();
 
-    assert_eq!(json(&out)["code"], "companion-loadout-format");
+    assert_eq!(json(&out)["error"]["code"], "companion-loadout-format");
 }
 
 #[test]

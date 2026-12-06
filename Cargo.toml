@@ -16,15 +16,17 @@ path = "src/bin/ctxloom-companion-local-pins.rs"
 
 [dependencies]
 # rust-support, pinned by full commit; all its crates at one rev.
-cli-support = { git = "https://github.com/benjaminabbitt/rust-support", rev = "232b80c3c2a47c873832c3fc4be4d09b52c4706d" }
-companion = { git = "https://github.com/benjaminabbitt/rust-support", rev = "232b80c3c2a47c873832c3fc4be4d09b52c4706d" }
-coded-diagnostic = { git = "https://github.com/benjaminabbitt/rust-support", rev = "232b80c3c2a47c873832c3fc4be4d09b52c4706d" }
-exit-code = { git = "https://github.com/benjaminabbitt/rust-support", rev = "232b80c3c2a47c873832c3fc4be4d09b52c4706d" }
-presentation = { git = "https://github.com/benjaminabbitt/rust-support", rev = "232b80c3c2a47c873832c3fc4be4d09b52c4706d" }
-file-system = { git = "https://github.com/benjaminabbitt/rust-support", rev = "232b80c3c2a47c873832c3fc4be4d09b52c4706d" }
-tidemark = { git = "https://github.com/benjaminabbitt/rust-support", rev = "232b80c3c2a47c873832c3fc4be4d09b52c4706d" }
-tidemark-files = { git = "https://github.com/benjaminabbitt/rust-support", rev = "232b80c3c2a47c873832c3fc4be4d09b52c4706d" }
-tidemark-toml = { git = "https://github.com/benjaminabbitt/rust-support", rev = "232b80c3c2a47c873832c3fc4be4d09b52c4706d" }
+cli-support = { git = "https://github.com/benjaminabbitt/rust-support", rev = "e9b61807813fc545c37a604cf66aa8b5358a9252" }
+companion = { git = "https://github.com/benjaminabbitt/rust-support", rev = "e9b61807813fc545c37a604cf66aa8b5358a9252" }
+coded-diagnostic = { git = "https://github.com/benjaminabbitt/rust-support", rev = "e9b61807813fc545c37a604cf66aa8b5358a9252" }
+exit-code = { git = "https://github.com/benjaminabbitt/rust-support", rev = "e9b61807813fc545c37a604cf66aa8b5358a9252" }
+presentation = { git = "https://github.com/benjaminabbitt/rust-support", rev = "e9b61807813fc545c37a604cf66aa8b5358a9252" }
+file-system = { git = "https://github.com/benjaminabbitt/rust-support", rev = "e9b61807813fc545c37a604cf66aa8b5358a9252" }
+tidemark = { git = "https://github.com/benjaminabbitt/rust-support", rev = "e9b61807813fc545c37a604cf66aa8b5358a9252" }
+tidemark-files = { git = "https://github.com/benjaminabbitt/rust-support", rev = "e9b61807813fc545c37a604cf66aa8b5358a9252" }
+tidemark-toml = { git = "https://github.com/benjaminabbitt/rust-support", rev = "e9b61807813fc545c37a604cf66aa8b5358a9252" }
+ply = { git = "https://github.com/benjaminabbitt/rust-support", rev = "e9b61807813fc545c37a604cf66aa8b5358a9252" }
+ply-macros = { git = "https://github.com/benjaminabbitt/rust-support", rev = "e9b61807813fc545c37a604cf66aa8b5358a9252" }
 clap = { version = "4.6", features = ["derive"] }
 dialoguer = "0.12"
 nix = { version = "0.32", features = ["user"] }
@@ -39,7 +41,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 walkdir = "2.5"
 
 [build-dependencies]
-coded-diagnostic = { git = "https://github.com/benjaminabbitt/rust-support", rev = "232b80c3c2a47c873832c3fc4be4d09b52c4706d", features = ["build"] }
+coded-diagnostic = { git = "https://github.com/benjaminabbitt/rust-support", rev = "e9b61807813fc545c37a604cf66aa8b5358a9252", features = ["build"] }
 
 [dev-dependencies]
 assert_cmd = "2.2"

@@ -164,11 +164,11 @@ fn test_check_reports_json_off_a_terminal() {
         .assert()
         .code(48)
         .get_output()
-        .stderr
+        .stdout
         .clone();
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
 
-    assert_eq!(v["code"], "local-pins-patched-lock");
+    assert_eq!(v["error"]["code"], "local-pins-patched-lock");
 }
 
 // ---- the pre-tool hook ------------------------------------------------------
