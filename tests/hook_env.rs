@@ -224,3 +224,109 @@ fn test_repin_stage_adds_to_the_index_git_hands_the_hook() {
         ["Cargo.lock", "Cargo.toml"]
     );
 }
+
+// ---- the unpatched lock is what a commit takes ---------------------------------
+
+impl Fx {
+    /// A real pre-commit hook running `repin --stage`, shared by every
+    /// worktree of the clone, so a commit gives it git's own variables.
+    fn install_pre_commit(&self) {
+        let hooks = self.consumer.join(".git/hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        let bin = assert_cmd::cargo::cargo_bin("cargo-local-pins");
+        let path = hooks.join("pre-commit");
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nexec '{}' local-pins repin --stage\n",
+                bin.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// `git commit -a` in the worktree, through the installed hook.
+    fn commit_all(&self) {
+        git_hooked(self, &["commit", "-a", "-q", "-m", "work"]);
+    }
+
+    fn read(&self, dir: &Path, rel: &str) -> String {
+        fs::read_to_string(dir.join(rel)).unwrap()
+    }
+}
+
+fn git_hooked(f: &Fx, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&f.wt)
+        .args(args)
+        .env("XDG_CONFIG_HOME", f.tmp.path().join("xdg"))
+        .env("CARGO_HOME", f.tmp.path().join("cargo-home"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn test_commit_a_with_a_patch_applied_and_nothing_to_move_commits_the_unpatched_lock() {
+    let f = Fx::new();
+    let unpatched = f.read(&f.wt, "Cargo.lock");
+    f.hook_cmd(&["--reapply"], &f.real_index())
+        .assert()
+        .success();
+    let patched = f.read(&f.wt, "Cargo.lock");
+    assert_ne!(patched, unpatched, "the patch rewrote the working lock");
+    fs::write(f.wt.join("src/main.rs"), "fn main() { /* edit */ }\n").unwrap();
+    f.install_pre_commit();
+
+    f.commit_all();
+
+    assert_eq!(git(&f.wt, &["show", "HEAD:Cargo.lock"]), unpatched.trim());
+    assert_eq!(
+        f.read(&f.wt, "Cargo.lock"),
+        patched,
+        "building keeps the checkouts"
+    );
+    assert!(git(&f.wt, &["show", "HEAD:src/main.rs"]).contains("edit"));
+}
+
+#[test]
+fn test_commit_a_with_a_patch_applied_and_pins_moved_commits_the_new_pins_unpatched() {
+    let f = Fx::new();
+    f.hook_cmd(&["--reapply"], &f.real_index())
+        .assert()
+        .success();
+    let head = f.advance();
+    f.install_pre_commit();
+
+    f.commit_all();
+
+    assert!(git(&f.wt, &["show", "HEAD:Cargo.toml"]).contains(&head));
+    let committed = git(&f.wt, &["show", "HEAD:Cargo.lock"]);
+    assert!(committed.contains(&head), "{committed}");
+    assert_eq!(f.read(&f.wt, "Cargo.lock").trim(), committed);
+}
+
+#[test]
+fn test_repin_stage_with_no_patch_and_nothing_to_move_stages_nothing() {
+    let f = Fx::new();
+    assert!(!f.wt.join(".cargo/local-pins.toml").exists());
+
+    f.hook_cmd(&["repin", "--stage"], &f.real_index())
+        .assert()
+        .success();
+
+    assert!(f.staged().is_empty());
+}
