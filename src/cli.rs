@@ -151,6 +151,12 @@ struct ApplyArgs {
     /// Print what would be written and write nothing
     #[arg(long)]
     dry_run: bool,
+    /// The git-hook form: do nothing unless local pins are already applied;
+    /// never prompt; write without asking; keep the checkout already
+    /// patched to when several match; report a refusal as one line on
+    /// stderr and exit 0
+    #[arg(long)]
+    reapply: bool,
 }
 
 impl From<Error> for Failure {

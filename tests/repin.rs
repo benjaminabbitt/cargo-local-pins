@@ -533,3 +533,94 @@ fn test_repin_keeps_the_applied_checkout_among_several() {
 
     assert!(f.read("Cargo.toml").contains(&head));
 }
+
+// ---- --reapply: the git-hook form of apply -----------------------------------
+
+impl Fx {
+    fn reapply(&self, extra: &[&str]) -> assert_cmd::assert::Assert {
+        let search = self.search();
+        let mut args = vec!["--reapply", "--search-path", search.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        self.cmd_in(&self.consumer, &args).assert()
+    }
+}
+
+#[test]
+fn test_reapply_with_no_patch_file_does_nothing_and_says_nothing() {
+    let f = Fx::new();
+
+    let out = f.reapply(&[]).success().get_output().clone();
+
+    assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+    assert!(!f.patch_file().exists(), "reapply never turns patching on");
+}
+
+#[test]
+fn test_reapply_patches_the_lock_again_without_asking_or_saying_anything() {
+    let f = Fx::new();
+    f.apply();
+    fs::copy(f.saved_lock(), f.consumer.join("Cargo.lock")).unwrap();
+    assert!(f.lock_source_of_dep_is_git());
+
+    let out = f.reapply(&[]).success().get_output().clone();
+
+    assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+    assert!(!f.lock_source_of_dep_is_git(), "patched again");
+}
+
+#[test]
+fn test_reapply_that_finds_several_checkouts_skips_with_one_stderr_line_and_exits_0() {
+    let f = Fx::new();
+    f.apply();
+    let patch = fs::read_to_string(f.patch_file()).unwrap();
+    // The patched checkout moves away; two others match the repository.
+    fs::rename(&f.checkout, f.tmp.path().join("search/dev/moved")).unwrap();
+    clone(&f.url, &f.tmp.path().join("search/wt/dep"));
+
+    let out = f.reapply(&[]).success().get_output().clone();
+
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.stdout.is_empty(), "{:?}", out.stdout);
+    assert_eq!(stderr.trim().lines().count(), 1, "{stderr}");
+    assert!(
+        stderr.contains("not re-applied") && stderr.contains(errmsg::AMBIGUOUS_CHECKOUT),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(f.patch_file()).unwrap(), patch);
+}
+
+#[test]
+fn test_reapply_outside_a_cargo_project_is_one_stderr_line_and_exit_0() {
+    let f = Fx::new();
+    let elsewhere = f.tmp.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+
+    let out = f
+        .cmd_in(&elsewhere, &["--reapply"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(stderr.trim().lines().count(), 1, "{stderr}");
+    assert!(stderr.contains("not re-applied"), "{stderr}");
+}
+
+#[test]
+fn test_apply_over_an_unpatched_lock_refreshes_the_saved_lock_for_clear() {
+    let f = Fx::new();
+    f.apply();
+    // A checkout or merge brought in a newer unpatched lock.
+    let newer = format!(
+        "{}# from another branch\n",
+        fs::read_to_string(f.saved_lock()).unwrap()
+    );
+    fs::write(f.consumer.join("Cargo.lock"), &newer).unwrap();
+
+    f.reapply(&[]).success();
+
+    assert_eq!(fs::read_to_string(f.saved_lock()).unwrap(), newer);
+    f.cmd_in(&f.consumer, &["clear"]).assert().success();
+    assert_eq!(f.read("Cargo.lock"), newer);
+}
