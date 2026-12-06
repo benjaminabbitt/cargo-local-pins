@@ -1217,7 +1217,17 @@ fn run_repin(args: &RepinArgs, voice: &Voice) -> Result<(), Failure> {
             edits.push((manifest.clone(), old.into_bytes(), new));
         }
     }
-    if edits.is_empty() || args.dry_run {
+    if args.dry_run {
+        return emit(voice, &report);
+    }
+    if edits.is_empty() {
+        // The working lock is patched while a patch is applied, and a commit
+        // that takes it (`git commit -a`) would commit the checkouts' paths.
+        // So the index gets the unpatched lock even when no pin moves; the
+        // working lock stays patched, for building.
+        if args.stage && patch_file.exists() {
+            report.staged = stage_unpatched_lock(&root)?;
+        }
         return emit(voice, &report);
     }
     let lock = update_pins(&root, &patch_file, &edits, &packages, &local)?;
@@ -1258,6 +1268,48 @@ fn git_tracks(root: &Path, file: &str) -> bool {
         .args(["ls-files", "--error-unmatch", "--", file])
         .output()
         .is_ok_and(|o| o.status.success())
+}
+
+/// Put the saved unpatched Cargo.lock into the index in place of the working
+/// one, which stays as it is. Returns the file staged, none when git does not
+/// track Cargo.lock or no unpatched lock was saved.
+fn stage_unpatched_lock(root: &Path) -> Result<Vec<String>, Error> {
+    let Some(saved) = saved_lock_path(root).filter(|p| p.exists()) else {
+        return Ok(Vec::new());
+    };
+    if !git_tracks(root, "Cargo.lock") {
+        return Ok(Vec::new());
+    }
+    let git_out = |mut cmd: std::process::Command, what: &str| -> Result<String, Error> {
+        let out = cmd.output().map_err(|e| io(what, e))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        } else {
+            Err(io(
+                what,
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            ))
+        }
+    };
+    let mut hash = crate::git::git_staging(root);
+    hash.args(["hash-object", "-w", "--"]).arg(&saved);
+    let oid = git_out(hash, "git hash-object")?;
+    let prefix = git_out(
+        {
+            let mut c = crate::git::git(root);
+            c.args(["rev-parse", "--show-prefix"]);
+            c
+        },
+        "git rev-parse",
+    )?;
+    let mut update = crate::git::git_staging(root);
+    update.args([
+        "update-index",
+        "--cacheinfo",
+        &format!("100644,{oid},{prefix}Cargo.lock"),
+    ]);
+    git_out(update, "git update-index")?;
+    Ok(vec!["Cargo.lock".to_string()])
 }
 
 /// `git add` exactly `files` (relative to `root`).
