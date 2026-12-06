@@ -19,3 +19,10 @@ pub const PATCHED_LOCK: &str =
 pub const INCLUDE_ADDED: &str =
     "added the optional include of local-pins.toml to .cargo/config.toml";
 pub const GITIGNORE_ADDED: &str = "added /.cargo/local-pins.toml to .gitignore";
+
+pub const DIRTY_CHECKOUT: &str = "has uncommitted changes to tracked files";
+pub const DETACHED_CHECKOUT: &str = "is on a detached HEAD";
+pub const DIVERGED_CHECKOUT: &str = "has diverged from its remote's default branch";
+pub const REPIN_LOCK_FAILED: &str = "cargo update could not move Cargo.lock to the new pins";
+/// Not an error: repin's warning on a pinned HEAD the remote lacks.
+pub const UNPUSHED_HEAD: &str = "is not pushed";

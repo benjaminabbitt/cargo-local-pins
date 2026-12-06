@@ -50,10 +50,70 @@ pub enum Error {
     PatchedLock {
         detail: String,
     },
+    /// A dependency checkout repin would pin to has uncommitted changes.
+    DirtyCheckout {
+        repo: String,
+        path: String,
+    },
+    /// A dependency checkout repin would pin to has no branch checked out.
+    DetachedCheckout {
+        repo: String,
+        path: String,
+    },
+    /// A dependency checkout repin would pin to and its remote's default
+    /// branch each have commits the other lacks.
+    DivergedCheckout {
+        repo: String,
+        path: String,
+        upstream: String,
+        tip: String,
+    },
+    /// `cargo update` could not move the lock to the new pins; nothing was
+    /// changed.
+    RepinLockFailed {
+        detail: String,
+    },
     Io {
         what: String,
         detail: String,
     },
+}
+
+/// What repin says and goes on: a diagnostic with a code and a catalog
+/// message, but no exit class.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Warning {
+    /// A pinned dependency's HEAD is not on its remote: the project can
+    /// build, and a push of it is refused until the dependency is pushed.
+    UnpushedHead {
+        repo: String,
+        rev: String,
+        detail: String,
+    },
+}
+
+impl fmt::Display for Warning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        diagnostic::display(self, f)
+    }
+}
+
+impl Diagnostic for Warning {
+    fn code(&self) -> &str {
+        match self {
+            Warning::UnpushedHead { .. } => code!("unpushed-head"),
+        }
+    }
+
+    fn args(&self) -> Vec<(&str, Arg)> {
+        match self {
+            Warning::UnpushedHead { repo, rev, detail } => vec![
+                ("repo", repo.as_str().into()),
+                ("rev", rev.as_str().into()),
+                ("detail", detail.as_str().into()),
+            ],
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -77,6 +137,10 @@ impl Diagnostic for Error {
             Error::UnknownSelection { .. } => code!("unknown-selection"),
             Error::PatchNotUsed { .. } => code!("patch-not-used"),
             Error::PatchedLock { .. } => code!("patched-lock"),
+            Error::DirtyCheckout { .. } => code!("dirty-checkout"),
+            Error::DetachedCheckout { .. } => code!("detached-checkout"),
+            Error::DivergedCheckout { .. } => code!("diverged-checkout"),
+            Error::RepinLockFailed { .. } => code!("repin-lock-failed"),
             Error::Io { .. } => code!("io-failed"),
         }
     }
@@ -88,7 +152,23 @@ impl Diagnostic for Error {
             | Error::BadMetadata { detail }
             | Error::BadConfig { detail }
             | Error::BadCargoConfig { detail }
+            | Error::RepinLockFailed { detail }
             | Error::PatchNotUsed { detail } => vec![("ext_err_txt", detail.as_str().into())],
+            Error::DirtyCheckout { repo, path } | Error::DetachedCheckout { repo, path } => vec![
+                ("repo", repo.as_str().into()),
+                ("path", path.as_str().into()),
+            ],
+            Error::DivergedCheckout {
+                repo,
+                path,
+                upstream,
+                tip,
+            } => vec![
+                ("repo", repo.as_str().into()),
+                ("path", path.as_str().into()),
+                ("upstream", upstream.as_str().into()),
+                ("tip", tip.as_str().into()),
+            ],
             Error::PatchedLock { detail } => vec![("locks", detail.as_str().into())],
             Error::AmbiguousCheckout { choices } => vec![("choices", choices.as_str().into())],
             Error::UnknownPick { pick, choices } => vec![
@@ -115,10 +195,14 @@ impl ExitClass for Error {
             | Error::AmbiguousCheckout { .. }
             | Error::UnknownPick { .. }
             | Error::UnknownSelection { .. }
-            | Error::PatchedLock { .. } => Exit::REFUSED,
+            | Error::PatchedLock { .. }
+            | Error::DirtyCheckout { .. }
+            | Error::DetachedCheckout { .. }
+            | Error::DivergedCheckout { .. } => Exit::REFUSED,
             Error::CargoMetadataFailed { .. }
             | Error::BadMetadata { .. }
             | Error::PatchNotUsed { .. }
+            | Error::RepinLockFailed { .. }
             | Error::Io { .. } => Exit::FAILED,
         }
     }
@@ -150,6 +234,21 @@ pub fn diagnostic_samples() -> Vec<Error> {
         Error::UnknownSelection { name: d() },
         Error::PatchNotUsed { detail: d() },
         Error::PatchedLock { detail: d() },
+        Error::DirtyCheckout {
+            repo: d(),
+            path: d(),
+        },
+        Error::DetachedCheckout {
+            repo: d(),
+            path: d(),
+        },
+        Error::DivergedCheckout {
+            repo: d(),
+            path: d(),
+            upstream: d(),
+            tip: d(),
+        },
+        Error::RepinLockFailed { detail: d() },
         Error::Io {
             what: d(),
             detail: d(),
@@ -224,6 +323,33 @@ mod tests {
                 Error::PatchedLock { detail: "d".into() },
                 errmsg::PATCHED_LOCK,
             ),
+            (
+                Error::DirtyCheckout {
+                    repo: "r".into(),
+                    path: "p".into(),
+                },
+                errmsg::DIRTY_CHECKOUT,
+            ),
+            (
+                Error::DetachedCheckout {
+                    repo: "r".into(),
+                    path: "p".into(),
+                },
+                errmsg::DETACHED_CHECKOUT,
+            ),
+            (
+                Error::DivergedCheckout {
+                    repo: "r".into(),
+                    path: "p".into(),
+                    upstream: "u".into(),
+                    tip: "t".into(),
+                },
+                errmsg::DIVERGED_CHECKOUT,
+            ),
+            (
+                Error::RepinLockFailed { detail: "d".into() },
+                errmsg::REPIN_LOCK_FAILED,
+            ),
         ];
         for (e, text) in pairs {
             assert!(
@@ -233,6 +359,34 @@ mod tests {
                 catalog.message(&e)
             );
         }
+    }
+
+    #[test]
+    fn test_the_unpushed_head_warning_renders_from_the_catalog() {
+        let w = Warning::UnpushedHead {
+            repo: "rust-support".into(),
+            rev: "abc123".into(),
+            detail: "2 commits ahead of origin/main".into(),
+        };
+
+        let message = catalog().render(&w).unwrap();
+
+        assert_eq!(w.code(), "local-pins-unpushed-head");
+        assert!(message.contains(errmsg::UNPUSHED_HEAD), "{message}");
+        for part in ["rust-support", "abc123", "2 commits ahead of origin/main"] {
+            assert!(message.contains(part), "{message}");
+        }
+    }
+
+    #[test]
+    fn test_repin_refusals_are_refused_and_a_lock_failure_failed() {
+        let at = || ("r".to_string(), "p".to_string());
+        let (repo, path) = at();
+        assert_eq!(Error::DirtyCheckout { repo, path }.exit(), Exit::REFUSED);
+        assert_eq!(
+            Error::RepinLockFailed { detail: "".into() }.exit(),
+            Exit::FAILED
+        );
     }
 
     #[test]
