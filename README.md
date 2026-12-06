@@ -9,6 +9,9 @@ machine-local path in a commit.
   includes (optionally, so a clone without it builds).
 - `cargo local-pins repin` moves each pinned `rev` (in every manifest of the
   workspace, and in `Cargo.lock`) to the HEAD of a local checkout.
+- A per-developer home config says which dependencies are developed locally,
+  per consumer project, and a fixed order (below) picks the checkout of each
+  in every worktree, a short-lived one included.
 - Run from git hooks, the two directions need no hand ceremony: a commit
   carries the new pins and an unpatched lock, and the working tree is patched
   again afterwards.
@@ -22,10 +25,89 @@ Licence: Apache-2.0 OR BSD-3-Clause.
 or, from a checkout, `cargo install --path . --locked` (`just install`). Cargo
 runs it as `cargo local-pins`.
 
-Checkouts are found under a search path: `search_paths = ["~/workspace"]` in
-`$XDG_CONFIG_HOME/local-pins/config.toml` (default: the home directory), or
-`--search-path DIR` per run. A checkout is matched to a dependency by its git
-remotes, whatever they are called.
+A checkout is matched to a dependency by its git remotes, whatever they are
+called. Where checkouts are searched for, and which dependencies are developed
+locally, is the home config (next).
+
+## The home config
+
+`$XDG_CONFIG_HOME/local-pins/config.toml` (default
+`~/.config/local-pins/config.toml`; the home is the account's, from the
+password database, not `$HOME`) is one per developer, never part of a project:
+a project's own file would be checked in and bind other developers. It is a
+stamped, versioned document, hand- and agent-editable; every edit the tool
+makes keeps your comments and order.
+
+```toml
+schema_version = 1
+search_paths = ["~/workspace"]        # optional, see "Where checkouts are searched"
+
+# Per consumer project, keyed by its canonical remote (every clone and
+# worktree of the project shares the entry). dependency = checkout label.
+[local."github.com/benjaminabbitt/ctxloom"]
+rust-support = "rust-support/main"
+
+# "*" is every project; a project's own entry wins, per dependency.
+[local."*"]
+harp = "harp/main"
+```
+
+A dependency is a repository (its URL's last segment) or a crate; a label is
+read as `--pick` reads it (any run of the checkout's path components). A key
+in `[local]` that names nothing in a project is ignored there, so `"*"` can
+list dependencies only some projects have.
+
+    cargo local-pins config add DEP --pick LABEL [--every-project]
+    cargo local-pins config search-path add DIR
+    cargo local-pins config show [NAME]... [--pick [KEY=]LABEL]...
+
+`config add` writes the entry under this project's remote (exit 48,
+`local-pins-no-remote`, when it has none: use `--every-project`, which writes
+under `"*"`), creating the file stamped when it is absent. `config show`
+prints, for this worktree, each dependency, the checkout chosen and WHICH RULE
+of the order chose it, the config entry the label came from, and how
+checkouts are searched for; `--format json` for a script.
+
+The file as it was before versions (no `schema_version`, `search_paths`
+alone) is read as it is and lifted by an upcaster; the first edit stamps it
+and keeps the old bytes beside it as `config.toml.pre-0`.
+
+### Where checkouts are searched for
+
+If `search_paths` is set (or `--search-path DIR` is given) exactly those roots
+are searched, with no walk up. If none is set, the search starts at the
+project's workspace root (else the working directory) and covers everything
+under its ancestors up to the account's home, nearest first, so checkouts
+beside the project come before those further away. It never goes above the
+home; a project outside the home is searched from its own root only. Labels are
+relative to the top of the search (the explicit root, or the home), so they do
+not change with where you run from. `config show` says which mode applied.
+
+## Which dependencies, and which checkout
+
+With no `NAME`, `apply`, `--reapply` and `repin` act on the TARGET SET: the
+dependencies the config lists for this project (its entry, else `"*"`) plus
+those this worktree's patch already holds, and nothing else. A dependency that
+has a checkout but is in neither is left alone. Explicit `NAME`s work for
+anything. The one exception is a plain `cargo local-pins` (not a hook) in a
+project with no config entry and no patch, which offers every git dependency
+as it always did.
+
+For each dependency, the first of these that decides wins:
+
+1. an explicit `--pick` (or `REPO=LABEL` / `CRATE=LABEL`);
+2. this worktree's existing patch (sticky: what was last chosen here);
+3. BRANCH PAIRING: the dependency's checkout on the same branch as this
+   worktree, if exactly one (two are ambiguous; a detached `HEAD` pairs with
+   nothing);
+4. the config's label for this project, else the `"*"` label;
+5. otherwise: the only checkout there is, or ambiguity: the hook forms
+   (`--reapply`, `repin --stage`) skip that dependency with one stderr line
+   and carry on with the rest; interactive use prompts; a script without a
+   terminal is refused (exit 48).
+
+`config show` names the rule (`pick`, `patch`, `branch`, `config-project`,
+`config-every-project`, `only-checkout`, or `ambiguous`).
 
 ## Apply
 
@@ -34,7 +116,8 @@ remotes, whatever they are called.
     cargo local-pins clear       # remove the patch; restore the pre-patch Cargo.lock
     cargo local-pins check       # refuse a staged or committed Cargo.lock a patch rewrote
 
-`NAME` is a repository (its URL's last segment) or a crate. With several
+`NAME` is a repository (its URL's last segment) or a crate; with none, the
+target set (above). With several
 checkouts of one repository, `--pick LABEL` (any run of the checkout's path
 components) or `--pick REPO=LABEL` / `--pick CRATE=LABEL` chooses; on a terminal
 it asks. Off a terminal it writes only with `--yes`, and refuses (exit 48) an
@@ -78,18 +161,76 @@ manifests). The working `Cargo.lock` is left unpatched; `cargo local-pins
 `apply` also refreshes the saved lock whenever it finds an unpatched
 `Cargo.lock` (a checkout or merge brought one in).
 
-With several checkouts and no `--pick`, repin keeps the one the patch file
-already points into.
+Repin chooses checkouts by the same order as apply, so with several and no
+`--pick` it keeps the one this worktree's patch already points into, and a
+branch of the same name pairs.
+
+Repin rewrites only the revs the workspace's own manifests declare. A git
+dependency that is only transitive (pinned in a dependency's manifest, present
+in `Cargo.lock`) is not rewritable from here: naming it is refused
+(`local-pins-unknown-selection`, exit 48) and listing it in the config is
+harmless. Its pin moves when its parent's does, through `cargo update`.
+
+## A transient worktree, from creation to reaping
+
+Short-lived worktrees (an agent's, a feature's) are the case the config, the
+order and the hooks exist for. This is one of them end to end, with the live
+example: ctxloom on branch `use-selector`, which pairs with the rust-support
+worktree on branch `use-selector`.
+
+**1. Created.** Make the dependency's worktree and the project's, on the same
+branch name:
+
+    git -C ~/workspace/rust-support/main worktree add -b use-selector ../use-selector
+    git -C ~/workspace/ctxloom/main worktree add -b use-selector ../use-selector
+
+The new project worktree has no `.cargo/local-pins.toml`, no saved lock: no
+state at all, and `--reapply` used to do nothing there for want of one.
+
+**2. post-checkout gets the pins.** Git runs `cargo local-pins --reapply`. The
+target set is the config's dependencies for this project (`rust-support` in
+the example) plus the patch's (none yet), so a fresh worktree is patched from
+the config alone. For each dependency the order above decides: nothing is
+explicit, there is no patch, and the rust-support checkout on `use-selector`
+pairs (rule 3), beating the config's label `rust-support/main`, which would
+have applied on any branch with no paired checkout (rule 4). Check it with
+`cargo local-pins config show` (`rule: branch`). If two checkouts are on the
+branch the dependency is skipped with one line (`skipped rust-support: several
+checkouts match ...`) and the rest are patched; `--pick` once (the patch then
+remembers it, rule 2) or fix the config.
+
+Pairing and the config reach dependencies the project only pulls in
+transitively too: if `harp` is pinned in rust-support's manifest and appears in
+`Cargo.lock`, a `harp` checkout on `use-selector` pairs and is patched in
+(cargo applies a `[patch]` anywhere in the graph), provided harp is in the
+target set (listed in the config, or already patched).
+
+**3. Work and commit.** Edit either side. At commit, `repin --stage` acts on
+the same target set by the same order, moves each pin the workspace's
+manifests declare to its chosen checkout's HEAD (refusing a dirty, detached or
+diverged checkout, warning about an unpushed HEAD), stages exactly what it
+changed, and the lock it stages is the unpatched one. A dependency that is only
+transitive is not repinned: its pin lives in its parent's manifest, and moves
+when that does. After the commit, post-commit re-applies the patch.
+
+**4. Reaped.** `git worktree remove` deletes the worktree and, with it, every
+trace: the patch file lives in the worktree, the saved lock under the
+worktree's own git directory (`.git/worktrees/<name>/local-pins/`), and the
+home config was never written by any of this. Nothing is left to clean, and
+nothing in the shared clone remembers it.
 
 ## Git hooks
 
-`cargo local-pins --reapply` is `apply` for a hook: it does nothing unless local
-pins are already applied, never prompts, writes without `--yes`, says nothing
-when it works, and when it cannot (an ambiguity, a failed patch) prints one line
-on stderr and exits 0. So it never blocks a checkout or a commit, and a clone
-that never applied local pins is left alone.
+`cargo local-pins --reapply` is `apply` for a hook: it acts on the target set
+(so it patches a fresh worktree from the config), never prompts, writes
+without `--yes`, says nothing when it works, and prints one stderr line, then
+exits 0, when it cannot (a failed patch), when it skips an ambiguous
+dependency, or when there is nothing to do (no config entry and no patch). So
+it never blocks a checkout or a commit, and a project nobody configured is
+left alone.
 
 The verbs know nothing of any hook manager. Wire them in either of these ways.
+This repository's own `lefthook.yml` does exactly this, like any consumer.
 
 ### lefthook
 

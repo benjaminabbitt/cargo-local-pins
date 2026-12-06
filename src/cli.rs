@@ -8,6 +8,9 @@
 //! cargo local-pins repin [NAME]... [--search-path DIR]... [--pick [KEY=]LABEL]... [--stage] [--dry-run]
 //! cargo local-pins scan [--search-path DIR]...
 //! cargo local-pins clear
+//! cargo local-pins config add DEP --pick LABEL [--every-project]
+//! cargo local-pins config show [NAME]... [--pick [KEY=]LABEL]...
+//! cargo local-pins config search-path add DIR
 //! cargo local-pins check
 //! cargo local-pins hook pre-tool
 //! cargo local-pins version
@@ -174,7 +177,7 @@ struct SearchArgs {
 
 #[derive(Args)]
 struct RepinArgs {
-    /// Repin only these: a repository (its URL's last segment) or a crate (default: all)
+    /// Repin only these: a repository (its URL's last segment) or a crate (default: the target set)
     #[arg(value_name = "NAME")]
     names: Vec<String>,
     #[command(flatten)]
@@ -192,7 +195,7 @@ struct RepinArgs {
 
 #[derive(Args)]
 struct ApplyArgs {
-    /// Patch only these: a repository (its URL's last segment) or a crate (default: all)
+    /// Patch only these: a repository (its URL's last segment) or a crate (default: the target set)
     #[arg(value_name = "NAME")]
     names: Vec<String>,
     #[command(flatten)]
@@ -206,9 +209,10 @@ struct ApplyArgs {
     /// Print what would be written and write nothing
     #[arg(long)]
     dry_run: bool,
-    /// The git-hook form: do nothing unless local pins are already applied;
-    /// never prompt; write without asking; keep the checkout already
-    /// patched to when several match; report a refusal as one line on
+    /// The git-hook form: patch the target set (the config's dependencies for
+    /// this project and those already patched), so a fresh worktree gets its
+    /// pins; never prompt; write without asking; skip an ambiguous
+    /// dependency; report a refusal, a skip or nothing-to-do as one line on
     /// stderr and exit 0
     #[arg(long)]
     reapply: bool,

@@ -45,8 +45,11 @@ run:
         Cargo.toml: run `cargo local-pins`.
 
         - `cargo local-pins <repo-or-crate>...` patches only those (a repo is
-          its URL's last segment, e.g. `rust-support`); with no names, every
-          git dependency that has a local checkout.
+          its URL's last segment, e.g. `rust-support`); with no names, the
+          TARGET SET: the dependencies the home config lists for this project
+          (its entry, else `"*"`) plus those this worktree's patch already
+          holds, and nothing else (a plain run with neither offers every git
+          dependency). `repin` and `--reapply` use the same set.
         - Several checkouts of one repo: choose with `--pick <label>` (any
           run of the checkout's path components, e.g. `--pick main`, else
           any part of its label, e.g. `--pick extract-substrate`), or
@@ -62,9 +65,44 @@ run:
           detached or diverged checkout, and warns (`unpushed-head`) when the
           HEAD is not pushed. `--stage` `git add`s exactly the files it
           changed. With local pins applied it leaves an unpatched lock.
-        - `cargo local-pins --reapply` is apply for a git hook: nothing unless
-          already applied, never prompts, one stderr line and exit 0 when it
-          cannot.
+        - `cargo local-pins --reapply` is apply for a git hook: it acts on the
+          target set (so a fresh worktree with no patch file is patched from
+          the config), never prompts, one stderr line and exit 0 when it
+          cannot, skips an ambiguous dependency, or has nothing to do.
+        - The home config, `$XDG_CONFIG_HOME/local-pins/config.toml`, is per
+          developer, never in the project: a stamped (`schema_version = 1`)
+          tidemark file, hand-editable, comments kept by every tool edit.
+          `[local."<remote>"] dep = "<label>"` says which dependencies this
+          project develops locally (keyed by its canonical remote, so every
+          clone and worktree shares it); `[local."*"]` is every project, the
+          project entry winning per dependency. `cargo local-pins config add
+          <dep> --pick <label> [--every-project]` writes it; `config show`
+          prints, per dependency, the checkout chosen and the rule that chose
+          it; `config search-path add <dir>` sets `search_paths`. Checkouts are
+          searched for in exactly `search_paths` when set, else from the
+          workspace root up to the account's home, nearest first.
+        - A TRANSIENT (agent, feature) worktree, end to end. Created:
+          `git worktree add -b <branch>` of the project (and of the dependency
+          on the same branch name): no patch file, no state. post-checkout
+          runs `--reapply`: the target set comes from the config, and each
+          dependency's checkout is chosen by the first rule that decides:
+          (1) an explicit `--pick`; (2) this worktree's existing patch; (3)
+          BRANCH PAIRING, the dependency's checkout on this worktree's own
+          branch (e.g. ctxloom `use-selector` with rust-support
+          `use-selector`; two are ambiguous, a detached HEAD pairs with
+          nothing); (4) the config's label, project entry then `"*"`; (5) the
+          only checkout, else hooks skip the dependency with one line and
+          interactive use prompts. A dependency only reached transitively
+          (pinned in a dependency's manifest, in Cargo.lock) is patched by
+          pairing or config like any other once it is in the target set.
+          Work and commit: `repin --stage` moves, by the same order, only the
+          target set's pins that the workspace's own manifests declare (a
+          transitive one is left to the manifest that pins it; naming it is
+          refused); post-commit re-applies. Reaped: `git worktree remove`
+          deletes the patch file and the saved lock (under the worktree's own
+          git dir) with the worktree; the home config is never written, so
+          nothing is left behind. Use `config show` to see why a checkout was
+          chosen.
         - Pin a PUSHED rev: Cargo fetches the pinned source even when it is
           patched, so a rev only a local checkout has never resolves. Push the
           dependency, then bump the pin in its own commit.

@@ -2,9 +2,11 @@
 #
 # A failing hook is a finding: fix the cause and commit again; never bypass
 # with --no-verify. The checks are the repository's own `just` recipes, one
-# simple command each. This file does not use local-pins' own hooks: moving
-# this project's pins at every commit is a choice for a consumer, wired as the
-# README shows.
+# simple command each. The pin hooks are local-pins' own, wired as the README
+# shows for any consumer (this repository dogfoods them): they need
+# `cargo local-pins` installed (`just install`), and act only on what the home
+# config lists for this project (or this worktree's patch), so a developer
+# with no entry sees one line saying there is nothing to do.
 
 # Show a command's output only when it fails, then the per-command summary.
 output:
@@ -16,15 +18,39 @@ pre-commit:
   # One at a time in priority order, stopping at the first failure.
   piped: true
   commands:
-    fmt:
+    repin:
       priority: 1
+      run: cargo local-pins repin --stage
+    lock:
+      priority: 2
+      run: cargo local-pins check
+    fmt:
+      priority: 3
       glob: "*.rs"
       run: just fmt-check
     clippy:
-      priority: 2
+      priority: 4
       glob: "*.{rs,toml}"
       run: just lint
     tests:
-      priority: 3
+      priority: 5
       glob: "*.{rs,toml,ftl,yaml}"
       run: just test
+
+# A fresh or changed worktree gets its pins from the home config and branch
+# pairing; a commit or merge patches the working tree again after the pins and
+# the unpatched lock were committed. Each is one stderr line at worst, exit 0.
+post-commit:
+  commands:
+    reapply:
+      run: cargo local-pins --reapply
+
+post-checkout:
+  commands:
+    reapply:
+      run: cargo local-pins --reapply
+
+post-merge:
+  commands:
+    reapply:
+      run: cargo local-pins --reapply
