@@ -122,8 +122,9 @@ run:
           to commit (the include tolerates the missing file).
         - Never commit a patched Cargo.lock. With the hooks, repin --stage
           stages the unpatched lock and post-commit patches again; without
-          them, cargo local-pins clear before staging Cargo.lock. cargo
-          local-pins check and the pre-tool hook refuse a patched lock.
+          them, cargo local-pins clear before staging Cargo.lock. The hook
+          needs no separate check; cargo local-pins check is a manual and CI
+          check, and the pre-tool hook also refuses a patched lock.
 
 init:
   tooling: "local-pins: install `cargo-local-pins` and `ctxloom-companion-local-pins` with `just install` in a local-pins checkout (cargo install --path <checkout> --locked)."

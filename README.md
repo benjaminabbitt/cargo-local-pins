@@ -185,6 +185,12 @@ unpatched lock the saved one (so `clear` restores a lock matching the repinned
 manifests). The working `Cargo.lock` is left unpatched; `cargo local-pins
 --reapply` (or any cargo command) patches it again.
 
+With `--stage`, when nothing moves, the saved unpatched lock is still put into
+the index (the index git hands the hook, so a `git commit -a` takes it), while
+the working `Cargo.lock` stays patched so building keeps using the checkouts.
+With no patch applied nothing is staged. So the pre-commit hook alone keeps a
+patched lock out of the commit.
+
 `apply` also refreshes the saved lock whenever it finds an unpatched
 `Cargo.lock` (a checkout or merge brought one in).
 
@@ -272,8 +278,6 @@ pre-commit:
   commands:
     repin:
       run: cargo local-pins repin --stage
-    lock:
-      run: cargo local-pins check
 post-commit:
   commands:
     reapply:
@@ -298,7 +302,7 @@ Executable scripts in `.git/hooks/` (shared by every worktree of a clone):
 ```sh
 # .git/hooks/pre-commit
 #!/bin/sh
-cargo local-pins repin --stage && cargo local-pins check
+cargo local-pins repin --stage
 ```
 
 ```sh
@@ -314,8 +318,10 @@ cargo local-pins --reapply || true
 cargo local-pins --reapply || true
 ```
 
-`cargo local-pins check` after `repin --stage` catches a `git commit -a` that
-would take a patched lock.
+`repin --stage` is the whole pre-commit step: it leaves the unpatched lock
+staged whenever a patch is applied, so a `git commit -a` cannot take a patched
+one. `cargo local-pins check` is not a second hook command; it is a manual and
+CI check that no staged or committed `Cargo.lock` was rewritten by a patch.
 
 ## JSON output
 

@@ -21,9 +21,6 @@ pre-commit:
     repin:
       priority: 1
       run: cargo local-pins repin --stage
-    lock:
-      priority: 2
-      run: cargo local-pins check
     fmt:
       priority: 3
       glob: "*.rs"
