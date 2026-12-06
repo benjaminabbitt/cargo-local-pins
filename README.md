@@ -158,6 +158,17 @@ checkout keeps its pin.
   does not have is pinned anyway, and the lock resolves from the local
   checkout. Push the dependency before pushing this project. Judged from the
   last fetch: repin fetches nothing.
+- Warned (`local-pins-split-revs`, on stderr, exit 0): after the lock is
+  rewritten, a repository repin moved is in `Cargo.lock` at more than one rev,
+  because a dependency (angzarr, taskloom, harp, ...) still pins the old one.
+  The split is permitted, not refused: cargo builds both copies side by side,
+  and rustc fails only where a type crosses between them, but a static or
+  registry in them is duplicated without a word. The note names the
+  repository, every rev present, and the packages that depend on the old rev,
+  which is where the next bump is due. One note per such repository. It is
+  judged on the lock as it stands after the rewrite, so `--dry-run`, which
+  writes no lock, cannot give it. A split in a repository repin did not move,
+  or one that existed with nothing moved, is not reported.
 - `cargo update` failing (exit 32, `local-pins-repin-lock-failed`) puts every
   file back.
 - `--stage` runs `git add` on exactly the files repin changed (the manifests,
@@ -312,8 +323,8 @@ document, the family's envelope, for an answer and for a failure alike:
 
 `type` names the value's schema (`Scan`, `Apply`, `Repin`, `Clear`, `Check`,
 `Version`, `ConfigShow`, `ConfigWritten`, all under `local-pins.cli.v1.`);
-`notes` holds what the command said and went on (repin's `unpushed-head`
-warning, with its `code`); a failure is `type` and `value` null and `error` the
+`notes` holds what the command said and went on (repin's `unpushed-head` and
+`split-revs` warnings, each with its `code`); a failure is `type` and `value` null and `error` the
 diagnostic (`error.code`, `error.message`, `error.ext.exit`), on stdout, with
 the exit code as usual. Not envelopes: `loadout` (yaml, as the companion
 protocol has it) and `hook pre-tool` (the host's own decision JSON).
