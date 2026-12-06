@@ -7,6 +7,7 @@ cargo-metadata-failed = cargo metadata failed: { $ext_err_txt }
 bad-metadata = could not read cargo metadata output: { $ext_err_txt }
 bad-config = could not parse the local-pins config file: { $ext_err_txt }
 bad-cargo-config = could not parse .cargo/config.toml: { $ext_err_txt }
+no-remote = { $root } has no git remote to key its config entry by; add a remote, or use --every-project
 ambiguous-checkout = more than one local checkout matches; choose one with --pick:{ $choices }
 unknown-pick = --pick names no matching checkout: { $pick }{ $choices }
 unknown-selection = { $name } names no git dependency or repository of this project

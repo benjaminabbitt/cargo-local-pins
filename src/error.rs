@@ -30,6 +30,11 @@ pub enum Error {
     BadCargoConfig {
         detail: String,
     },
+    /// `config add` for this project, which has no git remote to key the
+    /// entry by.
+    NoRemote {
+        root: String,
+    },
     /// Several checkouts and nothing chose: one `\n  ...` line per repository.
     AmbiguousCheckout {
         choices: String,
@@ -132,6 +137,7 @@ impl Diagnostic for Error {
             Error::BadMetadata { .. } => code!("bad-metadata"),
             Error::BadConfig { .. } => code!("bad-config"),
             Error::BadCargoConfig { .. } => code!("bad-cargo-config"),
+            Error::NoRemote { .. } => code!("no-remote"),
             Error::AmbiguousCheckout { .. } => code!("ambiguous-checkout"),
             Error::UnknownPick { .. } => code!("unknown-pick"),
             Error::UnknownSelection { .. } => code!("unknown-selection"),
@@ -176,6 +182,7 @@ impl Diagnostic for Error {
                 ("choices", choices.as_str().into()),
             ],
             Error::UnknownSelection { name } => vec![("name", name.as_str().into())],
+            Error::NoRemote { root } => vec![("root", root.as_str().into())],
             Error::Io { what, detail } => vec![
                 ("what", what.as_str().into()),
                 ("ext_err_txt", detail.as_str().into()),
@@ -192,6 +199,7 @@ impl ExitClass for Error {
             Error::NotACargoProject { .. }
             | Error::BadConfig { .. }
             | Error::BadCargoConfig { .. }
+            | Error::NoRemote { .. }
             | Error::AmbiguousCheckout { .. }
             | Error::UnknownPick { .. }
             | Error::UnknownSelection { .. }
@@ -226,6 +234,7 @@ pub fn diagnostic_samples() -> Vec<Error> {
         Error::BadMetadata { detail: d() },
         Error::BadConfig { detail: d() },
         Error::BadCargoConfig { detail: d() },
+        Error::NoRemote { root: d() },
         Error::AmbiguousCheckout { choices: d() },
         Error::UnknownPick {
             pick: d(),
@@ -298,6 +307,7 @@ mod tests {
                 Error::BadCargoConfig { detail: "d".into() },
                 errmsg::BAD_CARGO_CONFIG,
             ),
+            (Error::NoRemote { root: "r".into() }, errmsg::NO_REMOTE),
             (
                 Error::AmbiguousCheckout {
                     choices: "\n  c".into(),

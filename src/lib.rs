@@ -9,6 +9,7 @@ pub use error::{EN_US, Error};
 pub mod cargo_config;
 pub mod cli;
 pub mod config;
+pub mod consumer;
 pub mod deps;
 pub mod errmsg;
 pub mod error;

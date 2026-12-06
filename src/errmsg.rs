@@ -6,6 +6,7 @@ pub const CARGO_METADATA_FAILED: &str = "cargo metadata failed";
 pub const BAD_METADATA: &str = "could not read cargo metadata output";
 pub const BAD_CONFIG: &str = "could not parse the local-pins config file";
 pub const BAD_CARGO_CONFIG: &str = "could not parse .cargo/config.toml";
+pub const NO_REMOTE: &str = "has no git remote to key its config entry by";
 pub const AMBIGUOUS_CHECKOUT: &str = "more than one local checkout matches; choose one with --pick";
 pub const UNKNOWN_PICK: &str = "--pick names no matching checkout";
 pub const UNKNOWN_SELECTION: &str = "names no git dependency or repository of this project";
@@ -26,3 +27,9 @@ pub const DIVERGED_CHECKOUT: &str = "has diverged from its remote's default bran
 pub const REPIN_LOCK_FAILED: &str = "cargo update could not move Cargo.lock to the new pins";
 /// Not an error: repin's warning on a pinned HEAD the remote lacks.
 pub const UNPUSHED_HEAD: &str = "is not pushed";
+/// Not an error: the one stderr line of a hook form with no dependency to act on.
+pub const NOTHING_TO_DO: &str =
+    "nothing to do: no dependency is configured for this project and no patch is applied here";
+/// Not an error: the stderr line of a hook form that skipped a dependency.
+pub const SKIPPED_AMBIGUOUS: &str =
+    "several checkouts match: pick one with --pick, `config add`, or pair a branch";

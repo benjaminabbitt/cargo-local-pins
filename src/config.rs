@@ -165,28 +165,41 @@ pub fn load(fs: &dyn Fs, path: &Path) -> Result<Option<Opened<HomeConfig>>, Conf
 /// A directory made as `create_dir_all` makes one (0777 before the umask).
 const DIR_MODE: os::Mode = os::Mode::from_bits(0o777);
 
-/// Record `dep = label` under `[local.<key>]`, creating the file stamped when
-/// it is not there and editing it in place when it is: what the edit does not
-/// change keeps its bytes (comments, order), and a file carried up a version
-/// is first copied to `<file>.pre-<version>`.
-pub fn add(
-    fs: &dyn Fs,
-    path: &Path,
-    key: &str,
-    dep: &str,
-    label: &str,
-) -> Result<(), ConfigError> {
-    let record = |config: &mut HomeConfig| {
-        config.schema_version = SCHEMA_VERSION;
+/// Record `dep = label` under `[local.<key>]` (see [`edit`]).
+pub fn add(fs: &dyn Fs, path: &Path, key: &str, dep: &str, label: &str) -> Result<(), ConfigError> {
+    edit(fs, path, |config| {
         config
             .local
             .entry(key.to_string())
             .or_default()
             .insert(dep.to_string(), label.to_string());
-    };
+    })
+}
+
+/// Add `dir` to `search_paths` (see [`edit`]); a directory already there is
+/// left as it is.
+pub fn add_search_path(fs: &dyn Fs, path: &Path, dir: &str) -> Result<(), ConfigError> {
+    edit(fs, path, |config| {
+        let paths = config.search_paths.get_or_insert_with(Vec::new);
+        if !paths.iter().any(|p| p == dir) {
+            paths.push(dir.to_string());
+        }
+    })
+}
+
+/// Change the config with `change`, creating the file stamped when it is not
+/// there and editing it in place when it is: what the change does not touch
+/// keeps its bytes (comments, order), and a file carried up a version is
+/// first copied to `<file>.pre-<version>`.
+pub fn edit(
+    fs: &dyn Fs,
+    path: &Path,
+    change: impl FnOnce(&mut HomeConfig),
+) -> Result<(), ConfigError> {
     match load(fs, path)? {
         Some(mut opened) => {
-            record(&mut opened.object);
+            change(&mut opened.object);
+            opened.object.schema_version = SCHEMA_VERSION;
             tidemark_files::save(fs, path, &layout(), &opened, &registry())
                 .map(drop)
                 .map_err(bad)
@@ -196,7 +209,8 @@ pub fn add(
                 fs.create_dir_all(dir, DIR_MODE).map_err(bad)?;
             }
             let mut config = HomeConfig::default();
-            record(&mut config);
+            change(&mut config);
+            config.schema_version = SCHEMA_VERSION;
             tidemark_files::create(fs, path, &layout(), &config, &registry())
                 .map(drop)
                 .map_err(bad)
@@ -205,12 +219,12 @@ pub fn add(
 }
 
 impl HomeConfig {
-    /// The search path: `search_paths` resolved against `home`, else `home`.
-    pub fn search_paths(&self, home: &Path) -> Vec<PathBuf> {
-        match &self.search_paths {
-            None => vec![home.to_path_buf()],
-            Some(paths) => paths.iter().map(|p| resolve(p, home)).collect(),
-        }
+    /// The explicit search roots, resolved against `home`; `None` when the
+    /// file sets none (the search then walks up from the working directory).
+    pub fn search_paths(&self, home: &Path) -> Option<Vec<PathBuf>> {
+        self.search_paths
+            .as_ref()
+            .map(|paths| paths.iter().map(|p| resolve(p, home)).collect())
     }
 
     /// The labels for a consumer whose remote keys are `remotes`: its own
@@ -219,7 +233,10 @@ impl HomeConfig {
     pub fn effective(&self, remotes: &[String]) -> Result<BTreeMap<String, Label>, ConfigError> {
         let local = tidemark_files::to_value(&self.local).map_err(bad)?;
         let entry = |key: &str| match &local {
-            Value::Map(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()),
+            Value::Map(entries) => entries
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone()),
             _ => None,
         };
         let mut graph = Graph::builder();
@@ -293,8 +310,8 @@ mod tests {
     }
 
     #[test]
-    fn test_no_search_paths_defaults_to_home() {
-        assert_eq!(cfg("# nothing\n").search_paths(&home()), vec![home()]);
+    fn test_no_search_paths_means_no_explicit_root() {
+        assert_eq!(cfg("# nothing\n").search_paths(&home()), None);
     }
 
     #[test]
@@ -303,12 +320,12 @@ mod tests {
 
         assert_eq!(
             c.search_paths(&home()),
-            vec![
+            Some(vec![
                 PathBuf::from("/home/u/workspace"),
                 PathBuf::from("/home/u"),
                 PathBuf::from("/home/u/src"),
                 PathBuf::from("/opt/src"),
-            ]
+            ])
         );
     }
 
@@ -316,13 +333,16 @@ mod tests {
     fn test_tilde_user_is_not_expanded() {
         assert_eq!(
             cfg("search_paths = [\"~bob/w\"]\n").search_paths(&home()),
-            vec![PathBuf::from("/home/u/~bob/w")]
+            Some(vec![PathBuf::from("/home/u/~bob/w")])
         );
     }
 
     #[test]
     fn test_empty_search_paths_means_none() {
-        assert!(cfg("search_paths = []\n").search_paths(&home()).is_empty());
+        assert_eq!(
+            cfg("search_paths = []\n").search_paths(&home()),
+            Some(vec![])
+        );
     }
 
     #[test]
@@ -348,13 +368,15 @@ mod tests {
 
     #[test]
     fn test_a_stamped_file_is_read_as_it_is() {
-        let opened = parse(
-            "schema_version = 1\n[local.\"github.com/a/b\"]\nrust-support = \"main\"\n",
-        )
-        .unwrap();
+        let opened =
+            parse("schema_version = 1\n[local.\"github.com/a/b\"]\nrust-support = \"main\"\n")
+                .unwrap();
 
         assert!(!opened.migrated());
-        assert_eq!(opened.object.local["github.com/a/b"]["rust-support"], "main");
+        assert_eq!(
+            opened.object.local["github.com/a/b"]["rust-support"],
+            "main"
+        );
     }
 
     #[test]
@@ -445,8 +467,7 @@ mod tests {
             assert!(text.contains(kept), "lost {kept:?} in:\n{text}");
         }
         assert!(
-            text.find("# my local-pins config").unwrap()
-                < text.find("search_paths").unwrap()
+            text.find("# my local-pins config").unwrap() < text.find("search_paths").unwrap()
                 && text.find("search_paths").unwrap() < text.find("rust-support").unwrap(),
             "{text}"
         );
@@ -466,13 +487,55 @@ mod tests {
         add(&host_fs(), &path, EVERY_PROJECT, "harp", "main").unwrap();
 
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("# mine\n") && text.contains("# clones"), "{text}");
+        assert!(
+            text.contains("# mine\n") && text.contains("# clones"),
+            "{text}"
+        );
         let read = parse(&text).unwrap();
         assert!(!read.migrated(), "{text}");
         assert_eq!(read.object.search_paths, Some(vec!["~/w".to_string()]));
         assert_eq!(read.object.local[EVERY_PROJECT]["harp"], "main");
         let backup = tmp.path().join("config.toml.pre-0");
         assert_eq!(std::fs::read_to_string(backup).unwrap(), old);
+    }
+
+    #[test]
+    fn test_add_search_path_appends_once_keeping_comments() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "# mine\nschema_version = 1\nsearch_paths = [\"~/a\"]  # first\n",
+        )
+        .unwrap();
+
+        add_search_path(&host_fs(), &path, "~/b").unwrap();
+        add_search_path(&host_fs(), &path, "~/b").unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("# mine\n") && text.contains("# first"),
+            "{text}"
+        );
+        assert_eq!(
+            parse(&text).unwrap().object.search_paths,
+            Some(vec!["~/a".to_string(), "~/b".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_add_search_path_creates_the_stamped_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("c/config.toml");
+
+        add_search_path(&host_fs(), &path, "~/workspace").unwrap();
+
+        let read = parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(!read.migrated());
+        assert_eq!(
+            read.object.search_paths,
+            Some(vec!["~/workspace".to_string()])
+        );
     }
 
     #[test]

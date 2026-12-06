@@ -222,3 +222,115 @@ fn test_scan_skips_submodule_checkouts_but_keeps_worktrees() {
     let labels: Vec<_> = found.iter().map(|c| c.label.as_str()).collect();
     assert_eq!(labels, vec!["outer", "outer-wt"]);
 }
+
+// ---- the walk up from the working directory --------------------------------
+
+use local_pins::scan::{Search, scan_up};
+
+/// A fake home with checkouts at three distances from `home/ws/ctxloom/app`,
+/// and one outside the home.
+fn walk_fixture() -> (TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let remote = |n: &str| format!("https://x.example/{n}");
+    repo(&home.join("ws/ctxloom/app"), &[("origin", &remote("app"))]);
+    repo(
+        &home.join("ws/ctxloom/sibling"),
+        &[("origin", &remote("sib"))],
+    );
+    repo(
+        &home.join("ws/worktrees/far"),
+        &[("origin", &remote("far"))],
+    );
+    repo(&home.join("elsewhere"), &[("origin", &remote("else"))]);
+    repo(&tmp.path().join("outside"), &[("origin", &remote("out"))]);
+    let start = home.join("ws/ctxloom/app");
+    (tmp, home, start)
+}
+
+#[test]
+fn test_walk_up_finds_siblings_before_cousins_nearest_first() {
+    let (_tmp, home, start) = walk_fixture();
+
+    let found = scan_up(&start, &home);
+
+    let labels: Vec<&str> = found.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "ws/ctxloom/app",
+            "ws/ctxloom/sibling",
+            "ws/worktrees/far",
+            "elsewhere"
+        ]
+    );
+}
+
+#[test]
+fn test_walk_up_stops_at_the_home_and_never_looks_above_it() {
+    let (_tmp, home, start) = walk_fixture();
+
+    let found = scan_up(&start, &home);
+
+    assert!(found.iter().all(|c| c.path.starts_with(&home)));
+    assert!(!found.iter().any(|c| c.label.contains("outside")));
+}
+
+#[test]
+fn test_walk_up_labels_do_not_depend_on_where_it_starts() {
+    let (_tmp, home, _) = walk_fixture();
+
+    let from_far = scan_up(&home.join("ws/worktrees/far"), &home);
+    let from_app = scan_up(&home.join("ws/ctxloom/app"), &home);
+
+    let mut a: Vec<_> = from_far.iter().map(|c| c.label.clone()).collect();
+    let mut b: Vec<_> = from_app.iter().map(|c| c.label.clone()).collect();
+    a.sort();
+    b.sort();
+    assert_eq!(a, b);
+    assert_eq!(from_far[0].label, "ws/worktrees/far");
+}
+
+#[test]
+fn test_search_plan_explicit_roots_override_the_walk() {
+    let (_tmp, home, start) = walk_fixture();
+    let root = home.join("ws/worktrees");
+
+    let plan = Search::plan(Some(vec![root.clone()]), &start, &home);
+
+    assert_eq!(plan, Search::Explicit(vec![root.clone()]));
+    let labels: Vec<_> = plan.scan().into_iter().map(|c| c.label).collect();
+    assert_eq!(labels, ["far"]);
+}
+
+#[test]
+fn test_search_plan_without_roots_walks_from_the_start_to_the_home() {
+    let (_tmp, home, start) = walk_fixture();
+
+    let plan = Search::plan(None, &start, &home);
+
+    assert_eq!(
+        plan,
+        Search::WalkUp {
+            from: start.clone(),
+            to: home.clone()
+        }
+    );
+}
+
+#[test]
+fn test_search_plan_from_outside_the_home_searches_the_start_alone() {
+    let (tmp, home, _) = walk_fixture();
+    let start = tmp.path().join("outside");
+
+    let plan = Search::plan(None, &start, &home);
+
+    assert_eq!(
+        plan,
+        Search::WalkUp {
+            from: start.clone(),
+            to: start.clone()
+        }
+    );
+    assert_eq!(plan.scan().len(), 1);
+}

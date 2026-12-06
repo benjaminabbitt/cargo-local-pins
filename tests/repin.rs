@@ -38,6 +38,14 @@ impl Fx {
             consumer,
         };
         fs::write(f.consumer.join(".gitignore"), "target\n").unwrap();
+        // The home config: `dep` is developed locally, in every project.
+        let config = f.tmp.path().join("xdg/local-pins/config.toml");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(
+            &config,
+            "schema_version = 1\n\n[local.\"*\"]\ndep = \"dep\"\n",
+        )
+        .unwrap();
         f.cargo(&["generate-lockfile"]);
         git(&f.consumer, &["add", "-A"]);
         git(&f.consumer, &["commit", "-q", "-m", "consumer"]);
@@ -546,13 +554,13 @@ impl Fx {
 }
 
 #[test]
-fn test_reapply_with_no_patch_file_does_nothing_and_says_nothing() {
+fn test_reapply_with_no_patch_file_applies_the_configs_set_and_says_nothing() {
     let f = Fx::new();
 
     let out = f.reapply(&[]).success().get_output().clone();
 
     assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
-    assert!(!f.patch_file().exists(), "reapply never turns patching on");
+    assert!(f.patch_file().exists(), "a fresh worktree gets its pins");
 }
 
 #[test]
@@ -583,7 +591,7 @@ fn test_reapply_that_finds_several_checkouts_skips_with_one_stderr_line_and_exit
     assert!(out.stdout.is_empty(), "{:?}", out.stdout);
     assert_eq!(stderr.trim().lines().count(), 1, "{stderr}");
     assert!(
-        stderr.contains("not re-applied") && stderr.contains(errmsg::AMBIGUOUS_CHECKOUT),
+        stderr.contains("skipped upstream") && stderr.contains(errmsg::SKIPPED_AMBIGUOUS),
         "{stderr}"
     );
     assert_eq!(fs::read_to_string(f.patch_file()).unwrap(), patch);

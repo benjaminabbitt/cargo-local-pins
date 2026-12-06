@@ -61,6 +61,60 @@ pub fn scan(roots: &[PathBuf]) -> Vec<Checkout> {
         .collect()
 }
 
+/// How checkouts are looked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Search {
+    /// Exactly these roots: the user configured them, or passed
+    /// `--search-path`.
+    Explicit(Vec<PathBuf>),
+    /// No root is set: start at `from` and walk up through its ancestors to
+    /// `to` (the user's home, which the walk never leaves).
+    WalkUp { from: PathBuf, to: PathBuf },
+}
+
+impl Search {
+    /// The search for `explicit` roots when there are any, else a walk up
+    /// from `start` to `home`. A `start` outside `home` has no bound but
+    /// itself, so it is searched alone: the walk never climbs to `/`.
+    pub fn plan(explicit: Option<Vec<PathBuf>>, start: &Path, home: &Path) -> Search {
+        match explicit {
+            Some(roots) => Search::Explicit(roots),
+            None => Search::WalkUp {
+                from: start.to_path_buf(),
+                to: if start.starts_with(home) {
+                    home.to_path_buf()
+                } else {
+                    start.to_path_buf()
+                },
+            },
+        }
+    }
+
+    /// The checkouts this search finds.
+    pub fn scan(&self) -> Vec<Checkout> {
+        match self {
+            Search::Explicit(roots) => scan(roots),
+            Search::WalkUp { from, to } => scan_up(from, to),
+        }
+    }
+}
+
+/// Every checkout under `to`, nearest `from` first: those under `from`, then
+/// those only under its parent, and so on up to `to`; within one distance by
+/// path. Labels are relative to `to`, so they do not change with where the
+/// walk starts. Nothing outside `to` is searched.
+pub fn scan_up(from: &Path, to: &Path) -> Vec<Checkout> {
+    let from = from.canonicalize().unwrap_or_else(|_| from.to_path_buf());
+    let mut found = scan(&[to.to_path_buf()]);
+    let distance = |c: &Checkout| {
+        from.ancestors()
+            .position(|a| c.path.starts_with(a))
+            .unwrap_or(usize::MAX)
+    };
+    found.sort_by_key(|c| (distance(c), c.path.clone()));
+    found
+}
+
 /// Checkout directories under `root` (itself included), walking each of its
 /// top-level entries on its own thread (the walk itself drops files and
 /// skipped directories).
@@ -159,7 +213,7 @@ fn label(root: &Path, path: &Path) -> String {
 }
 
 /// Remote URLs in config order; none when git fails or there are none.
-fn remotes(checkout: &Path) -> Vec<String> {
+pub(crate) fn remotes(checkout: &Path) -> Vec<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(checkout)
@@ -170,6 +224,19 @@ fn remotes(checkout: &Path) -> Vec<String> {
         .lines()
         .filter_map(|line| line.split_once(' ').map(|(_, url)| url.to_string()))
         .collect()
+}
+
+/// The branch checked out at `dir`, `None` when HEAD is detached or `dir` is
+/// no checkout.
+pub fn branch_of(dir: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["symbolic-ref", "--short", "-q", "HEAD"])
+        .output()
+        .ok()?;
+    let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !branch.is_empty()).then_some(branch)
 }
 
 /// Checkouts keyed by the canonical form of each of their remotes.

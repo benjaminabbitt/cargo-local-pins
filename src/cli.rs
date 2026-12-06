@@ -32,13 +32,15 @@ use serde::Serialize;
 use tracing::info;
 
 use crate::cargo_config::{self, PATCH_FILE};
+use crate::config::Entry;
+use crate::consumer::Consumer;
 use crate::deps::{GitDep, declared_git_deps, locked_git_deps, locked_git_versions};
 use crate::error::{Error, Warning, io};
 use crate::gitremote::{canonical, names_repo, repo_name};
 use crate::guard::{self, Place};
 use crate::locate::find_package;
 use crate::render::{Patch, render as render_patch};
-use crate::scan::{Checkout, Index, scan};
+use crate::scan::{Checkout, Index, Search, branch_of};
 use crate::select::{self, Selection, select};
 use crate::{EN_US, LOADOUT, config, errmsg, gitignore, logmsg, repin};
 
@@ -91,6 +93,11 @@ enum Cmd {
     Clear,
     /// Move each pinned `rev` (every manifest, and Cargo.lock) to the HEAD of a local checkout
     Repin(RepinArgs),
+    /// The home config: which dependencies are developed locally, and which checkout each gets here
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
     /// Refuse a staged or committed Cargo.lock that a patch rewrote (exit 48)
     Check,
     /// Run as a hook: `pre-tool` reads a PreToolUse payload on stdin and
@@ -103,6 +110,53 @@ enum Cmd {
     Version,
     /// Print what local-pins contributes to an agent session (yaml)
     Loadout,
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// Declare a dependency as developed locally: write `dep = label` under this project's entry
+    Add(ConfigAddArgs),
+    /// Show, for this worktree, each dependency, the checkout chosen and the rule that chose it
+    Show(ConfigShowArgs),
+    /// The directories searched for checkouts
+    SearchPath {
+        #[command(subcommand)]
+        cmd: SearchPathCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum SearchPathCmd {
+    /// Add DIR to `search_paths`: with any set, only those are searched (no walk up)
+    Add {
+        #[arg(value_name = "DIR")]
+        dir: String,
+    },
+}
+
+#[derive(Args)]
+struct ConfigAddArgs {
+    /// A repository (its URL's last segment) or a crate
+    #[arg(value_name = "DEP")]
+    dep: String,
+    /// The checkout label to use (any run of its path components)
+    #[arg(long, value_name = "LABEL")]
+    pick: String,
+    /// Write under `"*"`, the entry every project shares, not this project's
+    #[arg(long)]
+    every_project: bool,
+}
+
+#[derive(Args)]
+struct ConfigShowArgs {
+    /// Show only these: a repository or a crate (default: this worktree's target set)
+    #[arg(value_name = "NAME")]
+    names: Vec<String>,
+    #[command(flatten)]
+    search: SearchArgs,
+    /// Preview an explicit choice: LABEL, or REPO=LABEL / CRATE=LABEL (repeatable)
+    #[arg(long, value_name = "[KEY=]LABEL")]
+    pick: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -240,6 +294,7 @@ fn run(cli: Cli, default_format: Format) -> Result<(), (Failure, Format)> {
         Some(Cmd::Scan { search }) => with_format(run_scan(&search, format)),
         Some(Cmd::Clear) => with_format(run_clear(format)),
         Some(Cmd::Repin(args)) => with_format(run_repin(&args, format)),
+        Some(Cmd::Config { cmd }) => with_format(run_config(&cmd, format)),
         Some(Cmd::Check) => with_format(run_check(format)),
         Some(Cmd::Hook {
             event: HookEvent::PreTool,
@@ -393,7 +448,7 @@ fn patched(text: &str) -> Vec<GitDep> {
 
 /// Where the home config is, and what it says (the defaults when there is
 /// no file).
-fn home_config() -> Result<(PathBuf, config::HomeConfig), Error> {
+pub(crate) fn home_config() -> Result<(PathBuf, config::HomeConfig), Error> {
     let home = config::real_home();
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
     let path = config::config_path(&home, xdg.as_deref());
@@ -414,11 +469,25 @@ fn host_fs() -> Result<file_system::Os, Error> {
     file_system::Os::new(os::host(), &cwd).map_err(|e| io("opening the filesystem", e))
 }
 
-fn search_paths(args: &SearchArgs) -> Result<Vec<PathBuf>, Error> {
-    if !args.search_paths.is_empty() {
-        return Ok(args.search_paths.clone());
+/// How checkouts are looked for from `start`: `--search-path`, else the
+/// config's `search_paths`, else a walk up from `start` to the user's home.
+fn search_plan(args: &SearchArgs, start: &Path) -> Result<Search, Error> {
+    let home = config::real_home();
+    let explicit = if args.search_paths.is_empty() {
+        home_config()?.1.search_paths(&home)
+    } else {
+        Some(args.search_paths.clone())
+    };
+    Ok(Search::plan(explicit, start, &home))
+}
+
+/// Where a search starts: the project's workspace root when there is one,
+/// else the working directory.
+fn search_start() -> Result<PathBuf, Error> {
+    match workspace_root() {
+        Ok(root) => Ok(root),
+        Err(_) => std::env::current_dir().map_err(|e| io("reading the current directory", e)),
     }
-    Ok(home_config()?.1.search_paths(&config::real_home()))
 }
 
 // ---- scan ------------------------------------------------------------------
@@ -449,7 +518,8 @@ impl Render for ScanReport {
 }
 
 fn run_scan(search: &SearchArgs, format: Format) -> Result<(), Failure> {
-    let rows = scan(&search_paths(search)?)
+    let rows = search_plan(search, &search_start()?)?
+        .scan()
         .into_iter()
         .map(|c| ScanRow {
             label: c.label,
@@ -458,6 +528,290 @@ fn run_scan(search: &SearchArgs, format: Format) -> Result<(), Failure> {
         })
         .collect();
     emit(format, &ScanReport(rows))
+}
+
+// ---- config ----------------------------------------------------------------
+
+fn run_config(cmd: &ConfigCmd, format: Format) -> Result<(), Failure> {
+    match cmd {
+        ConfigCmd::Add(args) => run_config_add(args, format),
+        ConfigCmd::Show(args) => run_config_show(args, format),
+        ConfigCmd::SearchPath {
+            cmd: SearchPathCmd::Add { dir },
+        } => run_search_path_add(dir, format),
+    }
+}
+
+#[derive(Serialize)]
+struct ConfigWritten {
+    file: String,
+    /// What was written: `[local.<key>] dep = label`, or `search_paths`.
+    key: Option<String>,
+    dep: Option<String>,
+    label: String,
+}
+
+impl Render for ConfigWritten {
+    fn json(&self) -> impl Serialize + '_ {
+        self
+    }
+
+    fn text(&self, out: &mut dyn Write) -> io::Result<()> {
+        match (&self.key, &self.dep) {
+            (Some(key), Some(dep)) => writeln!(
+                out,
+                "added {dep} = \"{}\" under [local.\"{key}\"] in {}",
+                self.label, self.file
+            ),
+            _ => writeln!(out, "added {} to search_paths in {}", self.label, self.file),
+        }
+    }
+}
+
+fn run_config_add(args: &ConfigAddArgs, format: Format) -> Result<(), Failure> {
+    let (file, _) = home_config()?;
+    let key = if args.every_project {
+        config::EVERY_PROJECT.to_string()
+    } else {
+        Consumer::read(&workspace_root()?)?.own_key()?.to_string()
+    };
+    config::add(&host_fs()?, &file, &key, &args.dep, &args.pick).map_err(bad_config)?;
+    emit(
+        format,
+        &ConfigWritten {
+            file: file.display().to_string(),
+            key: Some(key),
+            dep: Some(args.dep.clone()),
+            label: args.pick.clone(),
+        },
+    )
+}
+
+fn run_search_path_add(dir: &str, format: Format) -> Result<(), Failure> {
+    let (file, _) = home_config()?;
+    // The config resolves a relative path against the home, so a relative
+    // one given here is written as the absolute path it names from here.
+    let stored = if dir.starts_with('~') || Path::new(dir).is_absolute() {
+        dir.to_string()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| io("reading the current directory", e))?
+            .join(dir)
+            .display()
+            .to_string()
+    };
+    config::add_search_path(&host_fs()?, &file, &stored).map_err(bad_config)?;
+    emit(
+        format,
+        &ConfigWritten {
+            file: file.display().to_string(),
+            key: None,
+            dep: None,
+            label: stored,
+        },
+    )
+}
+
+#[derive(Serialize)]
+struct ShownConsumer {
+    root: String,
+    /// The canonical remote keys, the first being what `config add` writes.
+    remotes: Vec<String>,
+    /// The first of them, or null.
+    remote: Option<String>,
+    /// The `[local]` key the config has an entry for, or null.
+    project_key: Option<String>,
+    /// The checked-out branch, or null when HEAD is detached.
+    branch: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ShownSearch {
+    /// `explicit` (roots set in the config or by `--search-path`: searched
+    /// exactly) or `walk-up` (none set: from `from` up to `to`, the home).
+    mode: &'static str,
+    roots: Vec<String>,
+    from: Option<String>,
+    to: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ShownCheckout {
+    label: String,
+    path: String,
+}
+
+#[derive(Serialize)]
+struct ShownDependency {
+    name: String,
+    url: String,
+    crates: Vec<String>,
+    /// The rule that chose the checkout (`pick`, `patch`, `branch`,
+    /// `config-project`, `config-every-project`, `only-checkout`), or
+    /// `ambiguous` or `no-checkout` when none did.
+    rule: String,
+    checkout: Option<ShownCheckout>,
+    /// The labels of every checkout of it found.
+    candidates: Vec<String>,
+    config_label: Option<String>,
+    /// `project` or `every-project`: the config entry the label is from.
+    config_entry: Option<Entry>,
+}
+
+#[derive(Serialize)]
+struct ShowReport {
+    consumer: ShownConsumer,
+    config: String,
+    search: ShownSearch,
+    dependencies: Vec<ShownDependency>,
+}
+
+impl Render for ShowReport {
+    fn json(&self) -> impl Serialize + '_ {
+        self
+    }
+
+    fn text(&self, out: &mut dyn Write) -> io::Result<()> {
+        let c = &self.consumer;
+        writeln!(
+            out,
+            "project  {}  branch {}",
+            c.remote.as_deref().unwrap_or("(no remote)"),
+            c.branch.as_deref().unwrap_or("(detached)")
+        )?;
+        writeln!(out, "config   {}", self.config)?;
+        match (self.search.mode, &self.search.from, &self.search.to) {
+            ("walk-up", Some(from), Some(to)) => {
+                writeln!(out, "search   walk up from {from} to {to}")?
+            }
+            _ => writeln!(out, "search   {}", self.search.roots.join(", "))?,
+        }
+        for d in &self.dependencies {
+            match &d.checkout {
+                Some(co) => write!(
+                    out,
+                    "{}  ->  {} ({})  [{}]",
+                    d.name, co.label, co.path, d.rule
+                )?,
+                None if d.rule == "ambiguous" => write!(
+                    out,
+                    "{}  ->  several: {}  [ambiguous]",
+                    d.name,
+                    d.candidates.join(", ")
+                )?,
+                None => write!(
+                    out,
+                    "{}  ->  no local checkout of {}  [{}]",
+                    d.name, d.url, d.rule
+                )?,
+            }
+            if let (Some(label), Some(entry)) = (&d.config_label, d.config_entry) {
+                let from = match entry {
+                    Entry::Project => "this project",
+                    Entry::EveryProject => "every project",
+                };
+                write!(out, "  config: {label} ({from})")?;
+            }
+            writeln!(out)?;
+        }
+        if self.dependencies.is_empty() {
+            writeln!(out, "{}", errmsg::NOTHING_TO_DO)?;
+        }
+        Ok(())
+    }
+}
+
+fn run_config_show(args: &ConfigShowArgs, format: Format) -> Result<(), Failure> {
+    let root = workspace_root()?;
+    let patch_file = root.join(".cargo").join(PATCH_FILE);
+    let deps = project_git_deps(&root, &patch_file)?;
+    let consumer = Consumer::read(&root)?;
+    let patch_text = fs::read_to_string(&patch_file).unwrap_or_default();
+    let applied = applied_paths(&patch_text);
+    let in_patch = patched(&patch_text);
+    let Resolved {
+        index,
+        search,
+        choices,
+        ..
+    } = resolve(
+        &deps,
+        &Request {
+            names: &args.names,
+            search: &args.search,
+            pick: &args.pick,
+            applied: &applied,
+            prompt: false,
+            crates_pick_repos: false,
+            consumer: &consumer,
+            patched: &in_patch,
+            everything_unconfigured: false,
+        },
+    )?;
+    let mut dependencies: Vec<ShownDependency> = choices
+        .iter()
+        .map(|(repo, choice)| {
+            let label = label_for(repo, &consumer.labels);
+            let (rule, checkout) = match choice {
+                Choice::Chosen(c, rule) => (
+                    serde_json::to_value(rule)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .unwrap_or_default(),
+                    Some(ShownCheckout {
+                        label: c.label.clone(),
+                        path: c.path.display().to_string(),
+                    }),
+                ),
+                Choice::Ambiguous(_) => ("ambiguous".to_string(), None),
+                Choice::NoCheckout => ("no-checkout".to_string(), None),
+            };
+            ShownDependency {
+                name: repo_name(&repo.url).unwrap_or_else(|| repo.url.clone()),
+                url: repo.url.clone(),
+                crates: repo.deps.iter().map(|d| d.name.clone()).collect(),
+                rule,
+                checkout,
+                candidates: index
+                    .lookup(&repo.url)
+                    .iter()
+                    .map(|c| c.label.clone())
+                    .collect(),
+                config_label: label.map(|l| l.label.clone()),
+                config_entry: label.map(|l| l.from),
+            }
+        })
+        .collect();
+    dependencies.sort_by(|a, b| a.name.cmp(&b.name));
+    let shown_search = match &search {
+        Search::Explicit(roots) => ShownSearch {
+            mode: "explicit",
+            roots: roots.iter().map(|r| r.display().to_string()).collect(),
+            from: None,
+            to: None,
+        },
+        Search::WalkUp { from, to } => ShownSearch {
+            mode: "walk-up",
+            roots: Vec::new(),
+            from: Some(from.display().to_string()),
+            to: Some(to.display().to_string()),
+        },
+    };
+    emit(
+        format,
+        &ShowReport {
+            consumer: ShownConsumer {
+                root: root.display().to_string(),
+                remote: consumer.remote_keys.first().cloned(),
+                remotes: consumer.remote_keys.clone(),
+                project_key: consumer.project_key.clone(),
+                branch: consumer.branch.clone(),
+            },
+            config: consumer.config_path.display().to_string(),
+            search: shown_search,
+            dependencies,
+        },
+    )
 }
 
 // ---- clear -----------------------------------------------------------------
@@ -662,14 +1016,15 @@ fn run_repin(args: &RepinArgs, format: Format) -> Result<(), Failure> {
         lock: None,
         staged: Vec::new(),
     };
-    let applied = fs::read_to_string(&patch_file)
-        .map(|text| applied_paths(&text))
-        .unwrap_or_default();
+    let consumer = Consumer::read(&root)?;
+    let patch_text = fs::read_to_string(&patch_file).unwrap_or_default();
+    let applied = applied_paths(&patch_text);
+    let in_patch = patched(&patch_text);
     let Resolved {
         picks,
-        choices,
-        kept: _,
-        index: _,
+        mut choices,
+        idle,
+        ..
     } = resolve(
         &deps,
         &Request {
@@ -679,8 +1034,20 @@ fn run_repin(args: &RepinArgs, format: Format) -> Result<(), Failure> {
             applied: &applied,
             prompt: !args.stage && io::stdin().is_terminal(),
             crates_pick_repos: true,
+            consumer: &consumer,
+            patched: &in_patch,
+            everything_unconfigured: false,
         },
     )?;
+    if idle {
+        eprintln!("local-pins: {}", errmsg::NOTHING_TO_DO);
+        return emit(format, &report);
+    }
+    if args.stage {
+        for line in skip_ambiguous(&mut choices, &picks) {
+            eprintln!("{line}");
+        }
+    }
     let ambiguous = ambiguous_lines(&choices, &picks);
     if !ambiguous.is_empty() {
         return Err(Error::AmbiguousCheckout { choices: ambiguous }.into());
@@ -691,7 +1058,7 @@ fn run_repin(args: &RepinArgs, format: Format) -> Result<(), Failure> {
     let mut heads: BTreeMap<String, String> = BTreeMap::new();
     let mut local: Vec<(String, PathBuf)> = Vec::new();
     for (repo, choice) in &choices {
-        let Choice::Chosen(checkout) = choice else {
+        let Choice::Chosen(checkout, _) = choice else {
             for dep in &repo.deps {
                 report.kept.push(kept(dep, "no-checkout", None));
             }
@@ -974,10 +1341,27 @@ struct Repo {
     deps: Vec<GitDep>,
 }
 
+/// Which rule of the resolution order chose a checkout, first match wins:
+/// an explicit pick; the checkout this worktree is already patched to; a
+/// checkout on this worktree's own branch (pairing); the config's label for
+/// this project, then for every project; the only checkout there is.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "kebab-case")]
+enum Rule {
+    Pick,
+    Patch,
+    Branch,
+    ConfigProject,
+    ConfigEveryProject,
+    OnlyCheckout,
+    /// Chosen by the person at a prompt.
+    Prompt,
+}
+
 /// What became of a repository's checkouts.
 enum Choice {
     NoCheckout,
-    Chosen(Checkout),
+    Chosen(Checkout, Rule),
     Ambiguous(Vec<Checkout>),
 }
 
@@ -987,6 +1371,8 @@ struct PatchedRow {
     url: String,
     label: String,
     path: String,
+    /// The rule of the resolution order that chose the checkout.
+    rule: Rule,
     /// Set when the checkout's version is older than the pinned one.
     behind_pin: Option<BehindPin>,
 }
@@ -1022,6 +1408,10 @@ struct ApplyReport {
     config_edits: Vec<&'static str>,
     #[serde(skip)]
     note: Option<&'static str>,
+    /// Nothing to act on: no name given, and neither the config nor this
+    /// worktree's patch names a dependency of the project.
+    #[serde(skip)]
+    idle: bool,
 }
 
 impl Render for ApplyReport {
@@ -1084,24 +1474,23 @@ fn run_apply(args: &ApplyArgs, format: Format) -> Result<(), Failure> {
     emit(format, &plan_apply(args)?)
 }
 
-/// The hook form of apply: nothing unless a patch file is already there,
-/// nothing said when it works, one line on stderr when it cannot, and never
-/// a failure (a git hook that blocks or fails is worse than a stale patch).
+/// The hook form of apply: patches the target set (the config's dependencies
+/// for this project, and those this worktree's patch already holds), so a
+/// fresh worktree with no patch file gets its pins. Nothing said when it
+/// works; one stderr line for what it cannot do or has nothing to do; never a
+/// failure (a git hook that blocks or fails is worse than a stale patch).
 fn reapply(args: &ApplyArgs) {
-    let outcome = workspace_root().map_err(Failure::from).and_then(|root| {
-        if root.join(".cargo").join(PATCH_FILE).exists() {
-            plan_apply(args).map(drop)
-        } else {
-            Ok(())
+    match plan_apply(args) {
+        Ok(report) if report.idle => eprintln!("local-pins: {}", errmsg::NOTHING_TO_DO),
+        Ok(_) => {}
+        Err(failure) => {
+            let catalog = Catalog::en_us(&[EN_US, companion::EN_US]).expect("the catalogs load");
+            let message = catalog.message(&*failure.cause);
+            eprintln!(
+                "local-pins: not re-applied: {}",
+                message.split_whitespace().collect::<Vec<_>>().join(" ")
+            );
         }
-    });
-    if let Err(failure) = outcome {
-        let catalog = Catalog::en_us(&[EN_US, companion::EN_US]).expect("the catalogs load");
-        let message = catalog.message(&*failure.cause);
-        eprintln!(
-            "local-pins: not re-applied: {}",
-            message.split_whitespace().collect::<Vec<_>>().join(" ")
-        );
     }
 }
 
@@ -1117,6 +1506,7 @@ fn plan_apply(args: &ApplyArgs) -> Result<ApplyReport, Failure> {
         patch: None,
         config_edits: Vec::new(),
         note: None,
+        idle: false,
     };
     if deps.is_empty() {
         report.note = Some("no git dependencies: nothing to patch");
@@ -1124,18 +1514,17 @@ fn plan_apply(args: &ApplyArgs) -> Result<ApplyReport, Failure> {
     }
 
     let interactive = !args.reapply && io::stdin().is_terminal();
-    let applied = if args.reapply {
-        fs::read_to_string(&patch_file)
-            .map(|text| applied_paths(&text))
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let consumer = Consumer::read(&root)?;
+    let patch_text = fs::read_to_string(&patch_file).unwrap_or_default();
+    let applied = applied_paths(&patch_text);
+    let in_patch = patched(&patch_text);
     let Resolved {
         index,
         picks,
-        choices,
+        mut choices,
         kept: not_selected,
+        idle,
+        ..
     } = resolve(
         &deps,
         &Request {
@@ -1145,9 +1534,18 @@ fn plan_apply(args: &ApplyArgs) -> Result<ApplyReport, Failure> {
             applied: &applied,
             prompt: interactive,
             crates_pick_repos: false,
+            consumer: &consumer,
+            patched: &in_patch,
+            everything_unconfigured: !args.reapply,
         },
     )?;
     report.kept.extend(not_selected);
+    report.idle = idle;
+    if args.reapply {
+        for line in skip_ambiguous(&mut choices, &picks) {
+            eprintln!("{line}");
+        }
+    }
     let ambiguous = ambiguous_lines(&choices, &picks);
     if !ambiguous.is_empty() {
         return Err(Error::AmbiguousCheckout { choices: ambiguous }.into());
@@ -1159,7 +1557,7 @@ fn plan_apply(args: &ApplyArgs) -> Result<ApplyReport, Failure> {
         for dep in &repo.deps {
             let checkout = match picks.by_crate.get(&dep.name) {
                 Some(pick) => match select(candidates, Some(pick)) {
-                    Selection::One(c) => Some(c.clone()),
+                    Selection::One(c) => Some((c.clone(), Rule::Pick)),
                     Selection::None => None,
                     Selection::Ambiguous(_) | Selection::UnknownPick => {
                         return Err(Error::UnknownPick {
@@ -1170,11 +1568,11 @@ fn plan_apply(args: &ApplyArgs) -> Result<ApplyReport, Failure> {
                     }
                 },
                 None => match choice {
-                    Choice::Chosen(c) => Some(c.clone()),
+                    Choice::Chosen(c, rule) => Some((c.clone(), *rule)),
                     Choice::NoCheckout | Choice::Ambiguous(_) => None,
                 },
             };
-            let Some(checkout) = checkout else {
+            let Some((checkout, rule)) = checkout else {
                 report.kept.push(kept(dep, "no-checkout", None));
                 continue;
             };
@@ -1185,6 +1583,7 @@ fn plan_apply(args: &ApplyArgs) -> Result<ApplyReport, Failure> {
                         url: dep.url.clone(),
                         label: checkout.label.clone(),
                         path: path.display().to_string(),
+                        rule,
                         behind_pin: None,
                     });
                     patches.push(Patch {
@@ -1246,28 +1645,51 @@ struct Request<'a> {
     names: &'a [String],
     search: &'a SearchArgs,
     pick: &'a [String],
-    /// Directories a patch file already points into: a repository with
-    /// several checkouts and no pick keeps the one it is already patched to.
+    /// Directories this worktree's patch file already points into: the
+    /// checkout a repository is already patched to is kept (rule 2).
     applied: &'a [PathBuf],
     /// Ask on a terminal which checkout, when several remain.
     prompt: bool,
     /// A `CRATE=LABEL` pick chooses the checkout of the crate's whole
     /// repository (a pin is one rev per repository).
     crates_pick_repos: bool,
+    /// This worktree: its branch (for pairing) and what the config says.
+    consumer: &'a Consumer,
+    /// The packages this worktree's patch holds: with the config's, the
+    /// target set when no name is given.
+    patched: &'a [GitDep],
+    /// With no name, no config entry and no patch, act on every dependency
+    /// (a first `cargo local-pins` in a project) rather than on none.
+    everything_unconfigured: bool,
 }
 
 /// The repositories a command works on and the checkouts chosen for them.
 struct Resolved {
     index: Index,
+    search: Search,
     picks: Picks,
     choices: Vec<(Repo, Choice)>,
     /// Packages the names left out.
     kept: Vec<KeptRow>,
+    /// No name was given and nothing is in the target set.
+    idle: bool,
 }
 
-/// Select the packages `sel.names` name, group them by repository, and
-/// choose each repository's checkout. A repository still ambiguous (no
-/// pick, no applied checkout, no terminal to ask) stays `Choice::Ambiguous`.
+/// The config's label for `repo`, by its repository name or any of its crates.
+fn label_for<'c>(
+    repo: &Repo,
+    labels: &'c BTreeMap<String, config::Label>,
+) -> Option<&'c config::Label> {
+    labels
+        .iter()
+        .find(|(key, _)| names_repo(&repo.url, key) || repo.deps.iter().any(|d| d.name == **key))
+        .map(|(_, label)| label)
+}
+
+/// Select the packages the command acts on (the names, else the target set),
+/// group them by repository, and choose each repository's checkout by the
+/// resolution order. A repository still ambiguous (nothing in the order
+/// chose, no terminal to ask) stays `Choice::Ambiguous`.
 fn resolve(deps: &[GitDep], sel: &Request) -> Result<Resolved, Error> {
     for name in sel.names {
         if !deps
@@ -1277,12 +1699,27 @@ fn resolve(deps: &[GitDep], sel: &Request) -> Result<Resolved, Error> {
             return Err(Error::UnknownSelection { name: name.clone() });
         }
     }
+    let named = !sel.names.is_empty();
+    let configured = !sel.consumer.labels.is_empty() || !sel.patched.is_empty();
     let selected = |d: &GitDep| {
-        sel.names.is_empty()
-            || sel
-                .names
+        if named {
+            sel.names
                 .iter()
                 .any(|n| d.name == *n || names_repo(&d.url, n))
+        } else if configured {
+            let patched = sel
+                .patched
+                .iter()
+                .any(|p| p.name == d.name && canonical(&p.url) == canonical(&d.url));
+            let labelled = sel
+                .consumer
+                .labels
+                .keys()
+                .any(|k| d.name == *k || names_repo(&d.url, k));
+            patched || labelled
+        } else {
+            sel.everything_unconfigured
+        }
     };
     let picks = Picks::new(sel.pick, deps, sel.crates_pick_repos)?;
 
@@ -1303,13 +1740,20 @@ fn resolve(deps: &[GitDep], sel: &Request) -> Result<Resolved, Error> {
             .deps
             .push(dep.clone());
     }
+    let idle = !named && repos.is_empty();
 
-    let index = Index::new(scan(&search_paths(sel.search)?));
+    let search = search_plan(sel.search, &sel.consumer.root)?;
+    let index = Index::new(search.scan());
     let mut used_global: BTreeSet<&str> = BTreeSet::new();
     let mut choices: Vec<(Repo, Choice)> = Vec::new();
     for repo in repos.values() {
         let candidates = index.lookup(&repo.url);
-        let choice = choose(repo, candidates, &picks, sel.applied, &mut used_global)?;
+        let context = Context {
+            applied: sel.applied,
+            branch: sel.consumer.branch.as_deref(),
+            label: label_for(repo, &sel.consumer.labels),
+        };
+        let choice = choose(repo, candidates, &picks, &context, &mut used_global)?;
         choices.push((repo.clone(), choice));
     }
     if let Some(unused) = picks
@@ -1338,15 +1782,40 @@ fn resolve(deps: &[GitDep], sel: &Request) -> Result<Resolved, Error> {
             if undecided(repo, &picks).is_empty() {
                 continue;
             }
-            *choice = Choice::Chosen(prompt_checkout(repo, list)?);
+            *choice = Choice::Chosen(prompt_checkout(repo, list)?, Rule::Prompt);
         }
     }
     Ok(Resolved {
         index,
+        search,
         picks,
         choices,
         kept,
+        idle,
     })
+}
+
+/// Take out of `choices` each repository the order left ambiguous (a hook
+/// must not prompt or fail), and say each in one line.
+fn skip_ambiguous(choices: &mut Vec<(Repo, Choice)>, picks: &Picks) -> Vec<String> {
+    let mut lines = Vec::new();
+    choices.retain(|(repo, choice)| {
+        let Choice::Ambiguous(list) = choice else {
+            return true;
+        };
+        if undecided(repo, picks).is_empty() {
+            return true;
+        }
+        let labels: Vec<&str> = list.iter().map(|c| c.label.as_str()).collect();
+        lines.push(format!(
+            "local-pins: skipped {} ({}): {}",
+            repo_name(&repo.url).unwrap_or_else(|| repo.url.clone()),
+            errmsg::SKIPPED_AMBIGUOUS,
+            labels.join(", ")
+        ));
+        false
+    });
+    lines
 }
 
 /// The crates of `repo` with no `CRATE=` pick of their own.
@@ -1396,13 +1865,25 @@ fn labels_of(candidates: &[Checkout]) -> String {
     format!(" (checkouts: {})", labels.join(", "))
 }
 
-/// A repository's checkout: its `REPO=` pick, else the first bare pick that
-/// matches one of its checkouts, else the only one.
+/// What the order knows about this worktree.
+struct Context<'a> {
+    applied: &'a [PathBuf],
+    /// This worktree's branch; `None` when HEAD is detached.
+    branch: Option<&'a str>,
+    label: Option<&'a config::Label>,
+}
+
+/// A repository's checkout, by the resolution order, first match winning:
+/// (1) its `REPO=` pick, else the first bare pick that matches one of its
+/// checkouts; (2) the checkout this worktree is already patched to; (3) the
+/// checkout on this worktree's own branch (two of them are ambiguous);
+/// (4) the config's label for this project, then for every project; (5) the
+/// only checkout; else ambiguous.
 fn choose<'p>(
     repo: &Repo,
     candidates: &[Checkout],
     picks: &'p Picks,
-    applied: &[PathBuf],
+    context: &Context,
     used_global: &mut BTreeSet<&'p str>,
 ) -> Result<Choice, Error> {
     if candidates.is_empty() {
@@ -1421,19 +1902,55 @@ fn choose<'p>(
             matching.map(String::as_str)
         }
     };
-    Ok(match select(candidates, pick) {
-        Selection::None => Choice::NoCheckout,
-        Selection::One(c) => Choice::Chosen(c.clone()),
-        Selection::Ambiguous(list) => match already_patched(&list, applied) {
-            Some(c) => Choice::Chosen(c.clone()),
-            None => Choice::Ambiguous(list.into_iter().cloned().collect()),
-        },
-        Selection::UnknownPick => {
-            return Err(Error::UnknownPick {
-                pick: pick.unwrap_or_default().to_string(),
-                choices: labels_of(candidates),
-            });
+    let mut list: Vec<Checkout> = candidates.to_vec();
+    if pick.is_some() {
+        match select(candidates, pick) {
+            Selection::None => return Ok(Choice::NoCheckout),
+            Selection::One(c) => return Ok(Choice::Chosen(c.clone(), Rule::Pick)),
+            Selection::Ambiguous(narrowed) => list = narrowed.into_iter().cloned().collect(),
+            Selection::UnknownPick => {
+                return Err(Error::UnknownPick {
+                    pick: pick.unwrap_or_default().to_string(),
+                    choices: labels_of(candidates),
+                });
+            }
         }
+    }
+    let refs: Vec<&Checkout> = list.iter().collect();
+    if let Some(c) = already_patched(&refs, context.applied) {
+        return Ok(Choice::Chosen(c.clone(), Rule::Patch));
+    }
+    if let Some(branch) = context.branch {
+        let mut paired: Vec<Checkout> = list
+            .iter()
+            .filter(|c| branch_of(&c.path).as_deref() == Some(branch))
+            .cloned()
+            .collect();
+        match paired.len() {
+            0 => {}
+            1 => return Ok(Choice::Chosen(paired.remove(0), Rule::Branch)),
+            _ => return Ok(Choice::Ambiguous(paired)),
+        }
+    }
+    if let Some(label) = context.label {
+        let mut matched: Vec<Checkout> = select::matching(&list, &label.label)
+            .into_iter()
+            .cloned()
+            .collect();
+        let rule = match label.from {
+            Entry::Project => Rule::ConfigProject,
+            Entry::EveryProject => Rule::ConfigEveryProject,
+        };
+        match matched.len() {
+            0 => {}
+            1 => return Ok(Choice::Chosen(matched.remove(0), rule)),
+            _ => list = matched,
+        }
+    }
+    Ok(if list.len() == 1 {
+        Choice::Chosen(list.remove(0), Rule::OnlyCheckout)
+    } else {
+        Choice::Ambiguous(list)
     })
 }
 
