@@ -3,7 +3,8 @@ name = "local-pins"
 version = "0.1.0"
 edition = "2024"
 description = "Patch a project's pinned git dependencies with local checkouts, through a gitignored Cargo config include"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0 OR BSD-3-Clause"
+repository = "https://github.com/benjaminabbitt/cargo-local-pins"
 
 [[bin]]
 name = "cargo-local-pins"
