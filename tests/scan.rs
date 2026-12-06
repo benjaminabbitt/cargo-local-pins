@@ -225,7 +225,7 @@ fn test_scan_skips_submodule_checkouts_but_keeps_worktrees() {
 
 // ---- the walk up from the working directory --------------------------------
 
-use local_pins::scan::{Search, scan_up};
+use local_pins::scan::{Search, Walked, scan_up};
 
 /// A fake home with checkouts at three distances from `home/ws/ctxloom/app`,
 /// and one outside the home.
@@ -248,15 +248,22 @@ fn walk_fixture() -> (TempDir, std::path::PathBuf, std::path::PathBuf) {
     (tmp, home, start)
 }
 
+fn key(name: &str) -> String {
+    format!("x.example/{name}")
+}
+
+fn labels(w: &Walked) -> Vec<&str> {
+    w.found.iter().map(|c| c.label.as_str()).collect()
+}
+
 #[test]
-fn test_walk_up_finds_siblings_before_cousins_nearest_first() {
+fn test_a_full_walk_finds_siblings_before_cousins_nearest_first() {
     let (_tmp, home, start) = walk_fixture();
 
-    let found = scan_up(&start, &home);
+    let walked = scan_up(&start, &home, None);
 
-    let labels: Vec<&str> = found.iter().map(|c| c.label.as_str()).collect();
     assert_eq!(
-        labels,
+        labels(&walked),
         [
             "ws/ctxloom/app",
             "ws/ctxloom/sibling",
@@ -264,31 +271,96 @@ fn test_walk_up_finds_siblings_before_cousins_nearest_first() {
             "elsewhere"
         ]
     );
+    assert!(walked.complete);
 }
 
 #[test]
-fn test_walk_up_stops_at_the_home_and_never_looks_above_it() {
+fn test_a_sibling_is_found_without_scanning_the_rest() {
     let (_tmp, home, start) = walk_fixture();
 
-    let found = scan_up(&start, &home);
+    let walked = scan_up(&start, &home, Some(&[key("sib")]));
 
-    assert!(found.iter().all(|c| c.path.starts_with(&home)));
-    assert!(!found.iter().any(|c| c.label.contains("outside")));
+    assert!(labels(&walked).contains(&"ws/ctxloom/sibling"));
+    assert!(!labels(&walked).contains(&"ws/worktrees/far"), "{walked:?}");
+    assert!(!labels(&walked).contains(&"elsewhere"), "{walked:?}");
+    assert_eq!(walked.reached, Some(home.join("ws/ctxloom")));
+    assert!(!walked.complete);
 }
 
 #[test]
-fn test_walk_up_labels_do_not_depend_on_where_it_starts() {
+fn test_the_walk_stops_as_soon_as_every_target_has_a_candidate() {
+    let (_tmp, home, start) = walk_fixture();
+
+    let walked = scan_up(&start, &home, Some(&[key("sib"), key("far")]));
+
+    assert_eq!(walked.reached, Some(home.join("ws")));
+    assert!(labels(&walked).contains(&"ws/worktrees/far"));
+    assert!(!labels(&walked).contains(&"elsewhere"), "{walked:?}");
+}
+
+#[test]
+fn test_a_dependency_found_only_at_a_higher_ancestor_is_reached() {
+    let (_tmp, home, start) = walk_fixture();
+
+    let walked = scan_up(&start, &home, Some(&[key("else")]));
+
+    assert!(labels(&walked).contains(&"elsewhere"), "{walked:?}");
+    assert_eq!(walked.reached, Some(home.clone()));
+}
+
+#[test]
+fn test_the_walk_stops_at_the_home_and_never_looks_above_it() {
+    let (tmp, home, start) = walk_fixture();
+
+    let walked = scan_up(&start, &home, Some(&[key("out")]));
+
+    assert!(walked.found.iter().all(|c| c.path.starts_with(&home)));
+    assert!(!labels(&walked).iter().any(|l| l.contains("outside")));
+    assert_eq!(walked.reached, Some(home.clone()));
+    assert!(walked.complete, "went as far as it may and found nothing");
+    assert!(tmp.path().join("outside").exists());
+}
+
+#[test]
+fn test_a_farther_duplicate_is_not_seen_once_a_nearer_candidate_is_found() {
+    let (_tmp, home, start) = walk_fixture();
+    repo(
+        &home.join("ws/worktrees/sib-again"),
+        &[("origin", "https://x.example/sib")],
+    );
+
+    let walked = scan_up(&start, &home, Some(&[key("sib")]));
+
+    let sibs: Vec<_> = labels(&walked)
+        .into_iter()
+        .filter(|l| l.contains("sib"))
+        .collect();
+    assert_eq!(sibs, ["ws/ctxloom/sibling"]);
+}
+
+#[test]
+fn test_nothing_wanted_scans_nothing() {
+    let (_tmp, home, start) = walk_fixture();
+
+    let walked = scan_up(&start, &home, Some(&[]));
+
+    assert!(walked.found.is_empty());
+    assert_eq!(walked.reached, None);
+}
+
+#[test]
+fn test_walk_labels_do_not_depend_on_where_it_starts() {
     let (_tmp, home, _) = walk_fixture();
 
-    let from_far = scan_up(&home.join("ws/worktrees/far"), &home);
-    let from_app = scan_up(&home.join("ws/ctxloom/app"), &home);
+    let from_far = scan_up(&home.join("ws/worktrees/far"), &home, None);
+    let from_app = scan_up(&home.join("ws/ctxloom/app"), &home, None);
 
-    let mut a: Vec<_> = from_far.iter().map(|c| c.label.clone()).collect();
-    let mut b: Vec<_> = from_app.iter().map(|c| c.label.clone()).collect();
+    let mut a: Vec<_> = labels(&from_far).into_iter().map(String::from).collect();
+    let mut b: Vec<_> = labels(&from_app).into_iter().map(String::from).collect();
     a.sort();
     b.sort();
     assert_eq!(a, b);
-    assert_eq!(from_far[0].label, "ws/worktrees/far");
+    assert_eq!(from_far.found[0].label, "ws/worktrees/far");
 }
 
 #[test]

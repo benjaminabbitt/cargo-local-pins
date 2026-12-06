@@ -637,6 +637,13 @@ struct ShownSearch {
     roots: Vec<String>,
     from: Option<String>,
     to: Option<String>,
+    /// A walk up: the highest directory scanned (it stops as soon as every
+    /// target dependency has a candidate), or null.
+    reached: Option<String>,
+    /// A walk up: it went all the way to `to`.
+    complete: Option<bool>,
+    /// A walk up: what stopping early costs.
+    note: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -686,7 +693,13 @@ impl Render for ShowReport {
         writeln!(out, "config   {}", self.config)?;
         match (self.search.mode, &self.search.from, &self.search.to) {
             ("walk-up", Some(from), Some(to)) => {
-                writeln!(out, "search   walk up from {from} to {to}")?
+                writeln!(out, "search   walk up from {from} to {to}")?;
+                if let Some(reached) = &self.search.reached {
+                    writeln!(out, "         reached {reached}")?;
+                }
+                if let Some(note) = self.search.note {
+                    writeln!(out, "         {note}")?;
+                }
             }
             _ => writeln!(out, "search   {}", self.search.roots.join(", "))?,
         }
@@ -736,6 +749,8 @@ fn run_config_show(args: &ConfigShowArgs, format: Format) -> Result<(), Failure>
     let Resolved {
         index,
         search,
+        reached,
+        complete,
         choices,
         ..
     } = resolve(
@@ -793,12 +808,18 @@ fn run_config_show(args: &ConfigShowArgs, format: Format) -> Result<(), Failure>
             roots: roots.iter().map(|r| r.display().to_string()).collect(),
             from: None,
             to: None,
+            reached: None,
+            complete: None,
+            note: None,
         },
         Search::WalkUp { from, to } => ShownSearch {
             mode: "walk-up",
             roots: Vec::new(),
             from: Some(from.display().to_string()),
             to: Some(to.display().to_string()),
+            reached: reached.as_ref().map(|r| r.display().to_string()),
+            complete: Some(complete),
+            note: Some(errmsg::WALK_UP_TRADE_OFF),
         },
     };
     emit(
@@ -1671,6 +1692,9 @@ struct Request<'a> {
 struct Resolved {
     index: Index,
     search: Search,
+    /// How far a walk up went, and whether it went all the way.
+    reached: Option<PathBuf>,
+    complete: bool,
     picks: Picks,
     choices: Vec<(Repo, Choice)>,
     /// Packages the names left out.
@@ -1747,7 +1771,10 @@ fn resolve(deps: &[GitDep], sel: &Request) -> Result<Resolved, Error> {
     let idle = !named && repos.is_empty();
 
     let search = search_plan(sel.search, &sel.consumer.root)?;
-    let index = Index::new(search.scan());
+    let wanted: Vec<String> = repos.keys().cloned().collect();
+    let walked = search.scan_for(&wanted);
+    let (reached, complete) = (walked.reached, walked.complete);
+    let index = Index::new(walked.found);
     let mut used_global: BTreeSet<&str> = BTreeSet::new();
     let mut choices: Vec<(Repo, Choice)> = Vec::new();
     for repo in repos.values() {
@@ -1792,6 +1819,8 @@ fn resolve(deps: &[GitDep], sel: &Request) -> Result<Resolved, Error> {
     Ok(Resolved {
         index,
         search,
+        reached,
+        complete,
         picks,
         choices,
         kept,

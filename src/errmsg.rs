@@ -33,3 +33,5 @@ pub const NOTHING_TO_DO: &str =
 /// Not an error: the stderr line of a hook form that skipped a dependency.
 pub const SKIPPED_AMBIGUOUS: &str =
     "several checkouts match: pick one with --pick, `config add`, or pair a branch";
+/// Not an error: what a walk up that stops early costs, as `config show` says it.
+pub const WALK_UP_TRADE_OFF: &str = "the walk stops once every target dependency has a candidate: farther checkouts of it are not seen; pairing and labels choose among those found";

@@ -75,13 +75,29 @@ and keeps the old bytes beside it as `config.toml.pre-0`.
 ### Where checkouts are searched for
 
 If `search_paths` is set (or `--search-path DIR` is given) exactly those roots
-are searched, with no walk up. If none is set, the search starts at the
-project's workspace root (else the working directory) and covers everything
-under its ancestors up to the account's home, nearest first, so checkouts
-beside the project come before those further away. It never goes above the
-home; a project outside the home is searched from its own root only. Labels are
-relative to the top of the search (the explicit root, or the home), so they do
-not change with where you run from. `config show` says which mode applied.
+are searched, whole, with no walk up.
+
+If none is set, the search walks up, one level at a time, and stops early:
+
+1. the start (the project's workspace root, else the working directory) and
+   everything under it;
+2. then each ancestor's OTHER children (never one already scanned), nearest
+   ancestor first, so checkouts beside the project come before those further
+   away, until the account's home (the password database's, not `$HOME`) is
+   reached; it never goes above it, and a project outside the home is searched
+   from its own root only;
+3. and it STOPS as soon as every target dependency has at least one candidate.
+
+The trade-off: a farther duplicate of a dependency is not seen once a nearer
+candidate is found, and nothing beyond the level where the last dependency
+turned up is scanned at all, which is what keeps it cheap in a large home.
+Branch pairing and labels choose among the candidates found, so to reach a
+farther checkout, set `search_paths` (or `--search-path`). A dependency found
+nowhere sends the walk all the way to the home. `cargo local-pins scan` lists
+the whole walk. Labels are relative to the top of the search (the explicit
+root, or the home), so they do not change with where you run from.
+`config show` says which mode applied, the highest directory a walk reached,
+whether it went all the way, and the trade-off.
 
 ## Which dependencies, and which checkout
 

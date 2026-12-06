@@ -758,6 +758,50 @@ fn test_without_a_root_show_reports_a_walk_up_from_the_workspace_and_finds_sibli
     let dep = row(&shown, "dep");
     assert_eq!(dep["checkout"]["label"], "vendor/dep", "{shown}");
     assert_eq!(dep["candidates"].as_array().unwrap().len(), 1, "{shown}");
+    assert_eq!(shown["search"]["reached"], f.consumer.to_str().unwrap());
+    assert_eq!(shown["search"]["complete"], true);
+    assert!(
+        shown["search"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("not seen"),
+        "the trade-off is stated: {shown}"
+    );
+}
+
+#[test]
+fn test_config_show_text_states_the_walk_up_trade_off() {
+    let f = Fx::new();
+    fs::write(
+        f.config_path(),
+        "schema_version = 1\n[local.\"*\"]\ndep = \"dep\"\n",
+    )
+    .unwrap();
+    clone(&f.dep_url, &f.consumer.join("vendor/dep"));
+
+    let out = f
+        .cmd(&f.consumer, &["config", "show", "--format", "text"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("walk up from") && text.contains("not seen"),
+        "{text}"
+    );
+}
+
+#[test]
+fn test_an_explicit_root_reports_no_walk_and_no_trade_off() {
+    let f = Fx::new();
+
+    let shown = f.show(&[]);
+
+    assert!(shown["search"]["reached"].is_null(), "{shown}");
+    assert!(shown["search"]["note"].is_null(), "{shown}");
 }
 
 #[test]

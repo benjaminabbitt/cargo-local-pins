@@ -72,6 +72,18 @@ pub enum Search {
     WalkUp { from: PathBuf, to: PathBuf },
 }
 
+/// What a search found, and how far up it went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Walked {
+    pub found: Vec<Checkout>,
+    /// The highest directory a walk up scanned; `None` for an explicit root
+    /// (no walk) or when nothing was wanted.
+    pub reached: Option<PathBuf>,
+    /// The walk went all the way to its ceiling, so nothing wanted was
+    /// stopped short of.
+    pub complete: bool,
+}
+
 impl Search {
     /// The search for `explicit` roots when there are any, else a walk up
     /// from `start` to `home`. A `start` outside `home` has no bound but
@@ -90,29 +102,113 @@ impl Search {
         }
     }
 
-    /// The checkouts this search finds.
+    /// Every checkout this search can find: the whole walk, nearest first.
     pub fn scan(&self) -> Vec<Checkout> {
         match self {
             Search::Explicit(roots) => scan(roots),
-            Search::WalkUp { from, to } => scan_up(from, to),
+            Search::WalkUp { from, to } => scan_up(from, to, None).found,
+        }
+    }
+
+    /// The checkouts of the repositories `wanted` (canonical remote keys). A
+    /// walk up stops as soon as each has a candidate, so a farther checkout
+    /// of one already found is not seen; explicit roots are scanned whole.
+    pub fn scan_for(&self, wanted: &[String]) -> Walked {
+        match self {
+            Search::Explicit(roots) => Walked {
+                found: scan(roots),
+                reached: None,
+                complete: true,
+            },
+            Search::WalkUp { from, to } => scan_up(from, to, Some(wanted)),
         }
     }
 }
 
-/// Every checkout under `to`, nearest `from` first: those under `from`, then
-/// those only under its parent, and so on up to `to`; within one distance by
-/// path. Labels are relative to `to`, so they do not change with where the
-/// walk starts. Nothing outside `to` is searched.
-pub fn scan_up(from: &Path, to: &Path) -> Vec<Checkout> {
+/// Whether every key of `wanted` is a remote of some checkout of `found`.
+fn satisfied(found: &[Checkout], wanted: &[String]) -> bool {
+    wanted.iter().all(|key| {
+        found.iter().any(|c| {
+            c.remotes
+                .iter()
+                .any(|r| canonical(r).as_deref() == Some(key))
+        })
+    })
+}
+
+/// Look for checkouts nearest `from` first, one level at a time: `from`'s own
+/// subtree, then each ancestor's OTHER children (never the one already
+/// scanned), up to and including `to`, never above it. With `wanted` (the
+/// canonical remote keys of the repositories needed), stop as soon as each
+/// has a candidate; with `None`, go all the way. Labels are relative to `to`,
+/// so they do not change with where the walk starts.
+pub fn scan_up(from: &Path, to: &Path, wanted: Option<&[String]>) -> Walked {
     let from = from.canonicalize().unwrap_or_else(|_| from.to_path_buf());
-    let mut found = scan(&[to.to_path_buf()]);
-    let distance = |c: &Checkout| {
-        from.ancestors()
-            .position(|a| c.path.starts_with(a))
-            .unwrap_or(usize::MAX)
+    let to = to.canonicalize().unwrap_or_else(|_| to.to_path_buf());
+    let mut found: Vec<Checkout> = Vec::new();
+    let mut reached = None;
+    let relabel = |mut batch: Vec<Checkout>| {
+        for c in &mut batch {
+            c.label = label(&to, &c.path);
+        }
+        batch
     };
-    found.sort_by_key(|c| (distance(c), c.path.clone()));
-    found
+    let done = |found: &[Checkout]| wanted.is_some_and(|w| satisfied(found, w));
+    if wanted.is_some_and(<[String]>::is_empty) {
+        return Walked {
+            found,
+            reached,
+            complete: false,
+        };
+    }
+    found.extend(relabel(scan(std::slice::from_ref(&from))));
+    reached = Some(from.clone());
+    let mut came_from = from.clone();
+    let mut level = from.clone();
+    while !done(&found) && level != to {
+        let Some(parent) = level.parent().map(Path::to_path_buf) else {
+            break;
+        };
+        if !parent.starts_with(&to) {
+            break;
+        }
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if is_checkout(&parent) {
+            roots.push(parent.clone());
+        }
+        let mut children: Vec<PathBuf> = std::fs::read_dir(&parent)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .filter(|p| *p != came_from && !skipped_name(p))
+            .collect();
+        children.sort();
+        roots.extend(children);
+        let mut batch = relabel(scan(&roots));
+        if is_checkout(&parent) {
+            // `scan` of a checkout root walks all of it; the ancestor's own
+            // subtree below `came_from` is already in `found`.
+            batch.retain(|c| !found.iter().any(|f| f.path == c.path));
+        }
+        found.extend(batch);
+        reached = Some(parent.clone());
+        came_from = parent.clone();
+        level = parent;
+    }
+    let complete = level == to || !done(&found);
+    Walked {
+        found,
+        reached,
+        complete,
+    }
+}
+
+/// A hidden directory, `target` or `node_modules`, by its name.
+fn skipped_name(path: &Path) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy());
+    name.is_some_and(|n| n.starts_with('.') || SKIPPED_DIRS.contains(&n.as_ref()))
 }
 
 /// Checkout directories under `root` (itself included), walking each of its
