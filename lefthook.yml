@@ -1,0 +1,30 @@
+# Git hooks for this repository, managed by lefthook (`just hooks-install`).
+#
+# A failing hook is a finding: fix the cause and commit again; never bypass
+# with --no-verify. The checks are the repository's own `just` recipes, one
+# simple command each. This file does not use local-pins' own hooks: moving
+# this project's pins at every commit is a choice for a consumer, wired as the
+# README shows.
+
+# Show a command's output only when it fails, then the per-command summary.
+output:
+  - execution_out
+  - failure
+  - summary
+
+pre-commit:
+  # One at a time in priority order, stopping at the first failure.
+  piped: true
+  commands:
+    fmt:
+      priority: 1
+      glob: "*.rs"
+      run: just fmt-check
+    clippy:
+      priority: 2
+      glob: "*.{rs,toml}"
+      run: just lint
+    tests:
+      priority: 3
+      glob: "*.{rs,toml,ftl,yaml}"
+      run: just test

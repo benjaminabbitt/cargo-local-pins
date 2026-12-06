@@ -1,0 +1,35 @@
+# Development container for cargo-local-pins: what `just check` and the git
+# hooks (`just hooks-install`) need, on the family's base. The base is Debian
+# with apt and node, as the agent images layered on it expect (see
+# taskloom's .devcontainer/Containerfile, which this is cut down from).
+FROM node:22-slim
+
+ENV TERM=xterm-256color \
+    COLORTERM=truecolor
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        git ripgrep curl ca-certificates unzip jq \
+        build-essential pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+# Rust, with clippy and rustfmt (just lint, just fmt-check) and rust-analyzer.
+# Installed system-wide so whatever uid the container runs as can use it.
+ARG RUST_TOOLCHAIN=1.96.1
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal \
+        --default-toolchain ${RUST_TOOLCHAIN} \
+        --component clippy,rustfmt,rust-analyzer \
+    && chmod -R a+rwX ${RUSTUP_HOME} ${CARGO_HOME}
+
+# just: the task runner.
+RUN cargo install --locked just@1.40.0 \
+    && rm -rf ${CARGO_HOME}/registry ${CARGO_HOME}/git \
+    && chmod -R a+rwX ${CARGO_HOME}
+
+# lefthook: manages the git hooks (`just hooks-install`).
+ARG LEFTHOOK_VERSION=2.1.14
+RUN curl -fsSL https://github.com/evilmartians/lefthook/releases/download/v${LEFTHOOK_VERSION}/lefthook_${LEFTHOOK_VERSION}_Linux_x86_64.gz \
+        | gunzip > /usr/local/bin/lefthook && chmod +x /usr/local/bin/lefthook

@@ -21,3 +21,8 @@ fmt-check:
     cargo fmt --manifest-path {{TOP}}/Cargo.toml -- --check
 
 check: fmt-check lint test
+
+# Wire lefthook's git hooks (lefthook.yml) into .git/hooks. Worktrees share
+# .git/hooks, so this is once per clone. Needs lefthook.
+hooks-install:
+    lefthook install

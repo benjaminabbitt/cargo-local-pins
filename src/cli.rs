@@ -4,7 +4,8 @@
 //! companion host looks for).
 //!
 //! ```text
-//! cargo local-pins [NAME]... [--search-path DIR]... [--pick [KEY=]LABEL]... [--yes] [--dry-run]
+//! cargo local-pins [NAME]... [--search-path DIR]... [--pick [KEY=]LABEL]... [--yes] [--dry-run] [--reapply]
+//! cargo local-pins repin [NAME]... [--search-path DIR]... [--pick [KEY=]LABEL]... [--stage] [--dry-run]
 //! cargo local-pins scan [--search-path DIR]...
 //! cargo local-pins clear
 //! cargo local-pins check

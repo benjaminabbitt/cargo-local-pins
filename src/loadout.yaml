@@ -56,6 +56,15 @@ run:
           `--yes`. Output is json off a terminal; `--format text` for words.
         - `cargo local-pins scan` lists checkouts on the search path;
           `cargo local-pins clear` removes the patch file.
+        - `cargo local-pins repin [NAME]...` moves each pinned `rev` (every
+          manifest of the workspace, and Cargo.lock) to the HEAD of a local
+          checkout, chosen as apply chooses. It refuses (exit 48) a dirty,
+          detached or diverged checkout, and warns (`unpushed-head`) when the
+          HEAD is not pushed. `--stage` `git add`s exactly the files it
+          changed. With local pins applied it leaves an unpatched lock.
+        - `cargo local-pins --reapply` is apply for a git hook: nothing unless
+          already applied, never prompts, one stderr line and exit 0 when it
+          cannot.
         - Pin a PUSHED rev: Cargo fetches the pinned source even when it is
           patched, so a rev only a local checkout has never resolves. Push the
           dependency, then bump the pin in its own commit.
