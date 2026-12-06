@@ -39,7 +39,11 @@ pub fn rewrite_revs(
                 tables.extend(deps);
             }
             "target" => {
-                for (_, target) in item.as_table_like_mut().into_iter().flat_map(|t| t.iter_mut()) {
+                for (_, target) in item
+                    .as_table_like_mut()
+                    .into_iter()
+                    .flat_map(|t| t.iter_mut())
+                {
                     let Some(target) = target.as_table_like_mut() else {
                         continue;
                     };
@@ -94,6 +98,9 @@ pub fn rewrite_revs(
 }
 
 use std::path::Path;
+use std::process::Command;
+
+use crate::gitremote::canonical;
 
 /// Why a dependency checkout cannot be pinned to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,7 +118,10 @@ pub enum Problem {
 pub enum Pushed {
     Yes,
     /// Ahead of the remote's default branch by `ahead` commits.
-    No { upstream: String, ahead: usize },
+    No {
+        upstream: String,
+        ahead: usize,
+    },
     /// No remote of the checkout is the dependency's, or its default branch
     /// is not known here: nothing says HEAD is pushed.
     Unknown,
@@ -130,12 +140,98 @@ pub struct Inspection {
 /// Reads only what git already has: nothing is fetched, so "pushed" is as of
 /// the last fetch.
 pub fn inspect(path: &Path, url: &str) -> Inspection {
-    let _ = (path, url);
-    Inspection {
-        head: String::new(),
-        problems: Vec::new(),
-        pushed: Pushed::Yes,
+    let head = git(path, &["rev-parse", "HEAD"]).unwrap_or_default();
+    let mut problems = Vec::new();
+    if git(path, &["status", "--porcelain", "-uno"]).is_some_and(|s| !s.is_empty()) {
+        problems.push(Problem::Dirty);
     }
+    if git(path, &["symbolic-ref", "-q", "HEAD"]).is_none() {
+        problems.push(Problem::Detached);
+    }
+    let pushed = match upstream(path, url) {
+        None => Pushed::Unknown,
+        Some((name, tip)) => {
+            let is_ancestor =
+                |a: &str, b: &str| git_ok(path, &["merge-base", "--is-ancestor", a, b]);
+            if tip == head || is_ancestor(&head, &tip) {
+                Pushed::Yes
+            } else if is_ancestor(&tip, &head) {
+                let ahead = git(path, &["rev-list", "--count", &format!("{tip}..{head}")])
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0);
+                Pushed::No {
+                    upstream: name,
+                    ahead,
+                }
+            } else {
+                problems.push(Problem::Diverged {
+                    upstream: name,
+                    tip,
+                });
+                Pushed::Yes
+            }
+        }
+    };
+    Inspection {
+        head,
+        problems,
+        pushed,
+    }
+}
+
+/// The remote branch HEAD is judged against: the default branch of the
+/// remote whose URL is the dependency's, as `remote/branch` and its tip.
+fn upstream(path: &Path, url: &str) -> Option<(String, String)> {
+    let key = canonical(url)?;
+    let urls = git(path, &["config", "--get-regexp", r"^remote\..*\.url$"])?;
+    let remote = urls.lines().find_map(|line| {
+        let (name, value) = line.split_once(' ')?;
+        let name = name.strip_prefix("remote.")?.strip_suffix(".url")?;
+        (canonical(value)? == key).then(|| name.to_string())
+    })?;
+    let head_ref = format!("refs/remotes/{remote}/HEAD");
+    let branch = git(path, &["symbolic-ref", "-q", "--short", &head_ref]).or_else(|| {
+        ["main", "master"].iter().find_map(|b| {
+            let candidate = format!("{remote}/{b}");
+            git(
+                path,
+                &[
+                    "rev-parse",
+                    "-q",
+                    "--verify",
+                    &format!("refs/remotes/{candidate}"),
+                ],
+            )
+            .map(|_| candidate)
+        })
+    })?;
+    let tip = git(
+        path,
+        &[
+            "rev-parse",
+            "-q",
+            "--verify",
+            &format!("refs/remotes/{branch}"),
+        ],
+    )?;
+    Some((branch, tip))
+}
+
+/// A git command's trimmed stdout, or None when it fails.
+fn git(path: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(args)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn git_ok(path: &Path, args: &[&str]) -> bool {
+    git(path, args).is_some()
 }
 
 #[cfg(test)]
@@ -252,11 +348,10 @@ mod tests {
     // ---- inspecting a checkout ------------------------------------------------
 
     use std::fs;
-    use std::process::Command;
     use tempfile::TempDir;
 
     fn git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
+        let out = std::process::Command::new("git")
             .arg("-C")
             .arg(dir)
             .args(args)
@@ -268,7 +363,11 @@ mod tests {
             .env("GIT_COMMITTER_EMAIL", "t@example.com")
             .output()
             .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     }
 
