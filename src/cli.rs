@@ -548,7 +548,9 @@ struct Picks {
 }
 
 impl Picks {
-    fn new(raw: &[String], deps: &[GitDep]) -> Result<Picks, Error> {
+    /// With `crates_pick_repos`, a `CRATE=LABEL` pick is the `REPO=LABEL`
+    /// of the crate's repository; two picks that disagree are an error.
+    fn new(raw: &[String], deps: &[GitDep], crates_pick_repos: bool) -> Result<Picks, Error> {
         let mut picks = Picks {
             global: Vec::new(),
             by_crate: BTreeMap::new(),
@@ -559,8 +561,24 @@ impl Picks {
                 picks.global.push(p.clone());
                 continue;
             };
-            if deps.iter().any(|d| d.name == key) {
-                picks.by_crate.insert(key.to_string(), label.to_string());
+            if let Some(dep) = deps.iter().find(|d| d.name == key) {
+                if !crates_pick_repos {
+                    picks.by_crate.insert(key.to_string(), label.to_string());
+                    continue;
+                }
+                match picks.for_repo(&dep.url) {
+                    Some(other) if other != label => {
+                        return Err(Error::UnknownPick {
+                            pick: p.clone(),
+                            choices: " (another --pick chooses a different checkout of the same repository)".into(),
+                        });
+                    }
+                    Some(_) => {}
+                    None => picks.by_repo.push((
+                        repo_name(&dep.url).unwrap_or_else(|| dep.url.clone()),
+                        label.to_string(),
+                    )),
+                }
             } else if deps.iter().any(|d| names_repo(&d.url, key)) {
                 picks.by_repo.push((key.to_string(), label.to_string()));
             } else {
@@ -581,6 +599,7 @@ impl Picks {
 }
 
 /// One repository's git packages, as the project spells its URL.
+#[derive(Clone)]
 struct Repo {
     url: String,
     deps: Vec<GitDep>,
@@ -706,97 +725,25 @@ fn run_apply(args: &ApplyArgs, format: Format) -> Result<(), Failure> {
         return emit(format, &report);
     }
 
-    // Which packages the names select.
-    for name in &args.names {
-        if !deps
-            .iter()
-            .any(|d| d.name == *name || names_repo(&d.url, name))
-        {
-            return Err(Error::UnknownSelection { name: name.clone() }.into());
-        }
-    }
-    let selected = |d: &GitDep| {
-        args.names.is_empty()
-            || args
-                .names
-                .iter()
-                .any(|n| d.name == *n || names_repo(&d.url, n))
-    };
-    let picks = Picks::new(&args.pick, &deps)?;
-
-    let mut repos: BTreeMap<String, Repo> = BTreeMap::new();
-    for dep in &deps {
-        if !selected(dep) {
-            report.kept.push(kept(dep, "not-selected", None));
-            continue;
-        }
-        let key = canonical(&dep.url).unwrap_or_else(|| dep.url.clone());
-        repos
-            .entry(key)
-            .or_insert_with(|| Repo {
-                url: dep.url.clone(),
-                deps: Vec::new(),
-            })
-            .deps
-            .push(dep.clone());
-    }
-
-    let index = Index::new(scan(&search_paths(&args.search)?));
-    let mut used_global: BTreeSet<&str> = BTreeSet::new();
-    let mut choices: Vec<(&Repo, Choice)> = Vec::new();
-    for repo in repos.values() {
-        let candidates = index.lookup(&repo.url);
-        let choice = choose(repo, candidates, &picks, &mut used_global)?;
-        choices.push((repo, choice));
-    }
-    if let Some(unused) = picks
-        .global
-        .iter()
-        .find(|p| !used_global.contains(p.as_str()))
-    {
-        let mut labels: Vec<&str> = repos
-            .values()
-            .flat_map(|repo| index.lookup(&repo.url))
-            .map(|c| c.label.as_str())
-            .collect();
-        labels.sort_unstable();
-        labels.dedup();
-        return Err(Error::UnknownPick {
-            pick: unused.clone(),
-            choices: format!(" (checkouts: {})", labels.join(", ")),
-        }
-        .into());
-    }
-
-    // A repository still ambiguous for a package without its own pick.
     let interactive = io::stdin().is_terminal();
-    let mut ambiguous = String::new();
-    for (repo, choice) in &mut choices {
-        let Choice::Ambiguous(list) = choice else {
-            continue;
-        };
-        let undecided: Vec<&str> = repo
-            .deps
-            .iter()
-            .filter(|d| !picks.by_crate.contains_key(&d.name))
-            .map(|d| d.name.as_str())
-            .collect();
-        if undecided.is_empty() {
-            continue;
-        }
-        if interactive {
-            *choice = Choice::Chosen(prompt_checkout(repo, list)?);
-        } else {
-            let labels: Vec<&str> = list.iter().map(|c| c.label.as_str()).collect();
-            ambiguous.push_str(&format!(
-                "\n  {} ({}; crates {}): {}",
-                repo_name(&repo.url).unwrap_or_else(|| repo.url.clone()),
-                repo.url,
-                undecided.join(", "),
-                labels.join(", ")
-            ));
-        }
-    }
+    let Resolved {
+        index,
+        picks,
+        choices,
+        kept: not_selected,
+    } = resolve(
+        &deps,
+        &Request {
+            names: &args.names,
+            search: &args.search,
+            pick: &args.pick,
+            applied: &[],
+            prompt: interactive,
+            crates_pick_repos: false,
+        },
+    )?;
+    report.kept.extend(not_selected);
+    let ambiguous = ambiguous_lines(&choices, &picks);
     if !ambiguous.is_empty() {
         return Err(Error::AmbiguousCheckout { choices: ambiguous }.into());
     }
@@ -889,6 +836,147 @@ fn run_apply(args: &ApplyArgs, format: Format) -> Result<(), Failure> {
     emit(format, &report)
 }
 
+/// What a command's arguments select and how they choose among checkouts.
+struct Request<'a> {
+    names: &'a [String],
+    search: &'a SearchArgs,
+    pick: &'a [String],
+    /// Directories a patch file already points into: a repository with
+    /// several checkouts and no pick keeps the one it is already patched to.
+    applied: &'a [PathBuf],
+    /// Ask on a terminal which checkout, when several remain.
+    prompt: bool,
+    /// A `CRATE=LABEL` pick chooses the checkout of the crate's whole
+    /// repository (a pin is one rev per repository).
+    crates_pick_repos: bool,
+}
+
+/// The repositories a command works on and the checkouts chosen for them.
+struct Resolved {
+    index: Index,
+    picks: Picks,
+    choices: Vec<(Repo, Choice)>,
+    /// Packages the names left out.
+    kept: Vec<KeptRow>,
+}
+
+/// Select the packages `sel.names` name, group them by repository, and
+/// choose each repository's checkout. A repository still ambiguous (no
+/// pick, no applied checkout, no terminal to ask) stays `Choice::Ambiguous`.
+fn resolve(deps: &[GitDep], sel: &Request) -> Result<Resolved, Error> {
+    for name in sel.names {
+        if !deps
+            .iter()
+            .any(|d| d.name == *name || names_repo(&d.url, name))
+        {
+            return Err(Error::UnknownSelection { name: name.clone() });
+        }
+    }
+    let selected = |d: &GitDep| {
+        sel.names.is_empty()
+            || sel
+                .names
+                .iter()
+                .any(|n| d.name == *n || names_repo(&d.url, n))
+    };
+    let picks = Picks::new(sel.pick, deps, sel.crates_pick_repos)?;
+
+    let mut kept = Vec::new();
+    let mut repos: BTreeMap<String, Repo> = BTreeMap::new();
+    for dep in deps {
+        if !selected(dep) {
+            kept.push(self::kept(dep, "not-selected", None));
+            continue;
+        }
+        let key = canonical(&dep.url).unwrap_or_else(|| dep.url.clone());
+        repos
+            .entry(key)
+            .or_insert_with(|| Repo {
+                url: dep.url.clone(),
+                deps: Vec::new(),
+            })
+            .deps
+            .push(dep.clone());
+    }
+
+    let index = Index::new(scan(&search_paths(sel.search)?));
+    let mut used_global: BTreeSet<&str> = BTreeSet::new();
+    let mut choices: Vec<(Repo, Choice)> = Vec::new();
+    for repo in repos.values() {
+        let candidates = index.lookup(&repo.url);
+        let choice = choose(repo, candidates, &picks, sel.applied, &mut used_global)?;
+        choices.push((repo.clone(), choice));
+    }
+    if let Some(unused) = picks
+        .global
+        .iter()
+        .find(|p| !used_global.contains(p.as_str()))
+    {
+        let mut labels: Vec<&str> = repos
+            .values()
+            .flat_map(|repo| index.lookup(&repo.url))
+            .map(|c| c.label.as_str())
+            .collect();
+        labels.sort_unstable();
+        labels.dedup();
+        return Err(Error::UnknownPick {
+            pick: unused.clone(),
+            choices: format!(" (checkouts: {})", labels.join(", ")),
+        });
+    }
+
+    if sel.prompt {
+        for (repo, choice) in &mut choices {
+            let Choice::Ambiguous(list) = choice else {
+                continue;
+            };
+            if undecided(repo, &picks).is_empty() {
+                continue;
+            }
+            *choice = Choice::Chosen(prompt_checkout(repo, list)?);
+        }
+    }
+    Ok(Resolved {
+        index,
+        picks,
+        choices,
+        kept,
+    })
+}
+
+/// The crates of `repo` with no `CRATE=` pick of their own.
+fn undecided<'r>(repo: &'r Repo, picks: &Picks) -> Vec<&'r str> {
+    repo.deps
+        .iter()
+        .filter(|d| !picks.by_crate.contains_key(&d.name))
+        .map(|d| d.name.as_str())
+        .collect()
+}
+
+/// One `\n  ...` line per repository still ambiguous for a crate with no
+/// pick of its own; empty when none is.
+fn ambiguous_lines(choices: &[(Repo, Choice)], picks: &Picks) -> String {
+    let mut lines = String::new();
+    for (repo, choice) in choices {
+        let Choice::Ambiguous(list) = choice else {
+            continue;
+        };
+        let undecided = undecided(repo, picks);
+        if undecided.is_empty() {
+            continue;
+        }
+        let labels: Vec<&str> = list.iter().map(|c| c.label.as_str()).collect();
+        lines.push_str(&format!(
+            "\n  {} ({}; crates {}): {}",
+            repo_name(&repo.url).unwrap_or_else(|| repo.url.clone()),
+            repo.url,
+            undecided.join(", "),
+            labels.join(", ")
+        ));
+    }
+    lines
+}
+
 fn kept(dep: &GitDep, reason: &'static str, label: Option<&str>) -> KeptRow {
     KeptRow {
         name: dep.name.clone(),
@@ -909,6 +997,7 @@ fn choose<'p>(
     repo: &Repo,
     candidates: &[Checkout],
     picks: &'p Picks,
+    applied: &[PathBuf],
     used_global: &mut BTreeSet<&'p str>,
 ) -> Result<Choice, Error> {
     if candidates.is_empty() {
@@ -930,7 +1019,10 @@ fn choose<'p>(
     Ok(match select(candidates, pick) {
         Selection::None => Choice::NoCheckout,
         Selection::One(c) => Choice::Chosen(c.clone()),
-        Selection::Ambiguous(list) => Choice::Ambiguous(list.into_iter().cloned().collect()),
+        Selection::Ambiguous(list) => match already_patched(&list, applied) {
+            Some(c) => Choice::Chosen(c.clone()),
+            None => Choice::Ambiguous(list.into_iter().cloned().collect()),
+        },
         Selection::UnknownPick => {
             return Err(Error::UnknownPick {
                 pick: pick.unwrap_or_default().to_string(),
@@ -938,6 +1030,15 @@ fn choose<'p>(
             });
         }
     })
+}
+
+/// The one of `list` an `applied` path is inside, when exactly one is.
+fn already_patched<'c>(list: &[&'c Checkout], applied: &[PathBuf]) -> Option<&'c Checkout> {
+    let mut inside = list
+        .iter()
+        .filter(|c| applied.iter().any(|p| p.starts_with(&c.path)));
+    let first = inside.next()?;
+    inside.next().is_none().then_some(*first)
 }
 
 fn prompt_checkout(repo: &Repo, list: &[Checkout]) -> Result<Checkout, Error> {
