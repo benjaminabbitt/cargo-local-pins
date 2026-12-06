@@ -103,18 +103,17 @@ run:
           git dir) with the worktree; the home config is never written, so
           nothing is left behind. Use `config show` to see why a checkout was
           chosen.
-        - Pin a PUSHED rev: Cargo fetches the pinned source even when it is
-          patched, so a rev only a local checkout has never resolves. Push the
-          dependency, then bump the pin in its own commit.
+        - Repin pins the checkout's HEAD even when it is unpushed and warns
+          (unpushed-head); the lock then resolves from the local checkout.
+          Push the dependency before pushing this project: the pre-push check
+          refuses an unpushed pin.
         - Apply says when it adds the optional include to
           `.cargo/config.toml` and the entry to `.gitignore`; both are safe
           to commit (the include tolerates the missing file).
-        - A patched Cargo.lock must not be committed. Commit code while
-          patched, but leave Cargo.lock unstaged; `cargo local-pins check`
-          refuses a staged or committed patched lock, and a pre-tool hook
-          denies a `git commit -a` or `git push` that would take one. To
-          finish: `cargo local-pins clear`, which removes the patch file and
-          puts Cargo.lock back as it was before the first patch.
+        - Never commit a patched Cargo.lock. With the hooks, repin --stage
+          stages the unpatched lock and post-commit patches again; without
+          them, cargo local-pins clear before staging Cargo.lock. cargo
+          local-pins check and the pre-tool hook refuse a patched lock.
 
 init:
   tooling: "local-pins: install `cargo-local-pins` and `ctxloom-companion-local-pins` with `just install` in a local-pins checkout (cargo install --path <checkout> --locked)."
