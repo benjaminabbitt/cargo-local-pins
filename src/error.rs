@@ -3,11 +3,11 @@
 
 use std::fmt;
 
-use diagnostic::{Arg, Diagnostic, code};
+use coded_diagnostic::{Arg, Diagnostic, code};
 use exit_code::{Exit, ExitClass};
 use presentation::Source;
 
-/// This crate's en-US messages, under its package name (`diagnostic::build`).
+/// This crate's en-US messages, under its package name (`coded_diagnostic::build`).
 pub const EN_US: Source = (
     env!("CARGO_PKG_NAME"),
     include_str!(concat!(env!("OUT_DIR"), "/en-US.ftl")),
@@ -94,7 +94,7 @@ pub enum Warning {
 
 impl fmt::Display for Warning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        diagnostic::display(self, f)
+        coded_diagnostic::display(self, f)
     }
 }
 
@@ -118,7 +118,7 @@ impl Diagnostic for Warning {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        diagnostic::display(self, f)
+        coded_diagnostic::display(self, f)
     }
 }
 

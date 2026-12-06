@@ -300,7 +300,7 @@ fn run_pre_tool() {
 }
 
 /// A usage error: refused.
-fn refused(cause: impl diagnostic::Diagnostic + 'static) -> Failure {
+fn refused(cause: impl coded_diagnostic::Diagnostic + 'static) -> Failure {
     Failure {
         cause: Box::new(cause),
         exit: Exit::REFUSED,
@@ -726,7 +726,7 @@ fn run_repin(args: &RepinArgs, format: Format) -> Result<(), Failure> {
                 detail,
             };
             report.warnings.push(WarningRow {
-                code: diagnostic::Diagnostic::code(&warning).to_string(),
+                code: coded_diagnostic::Diagnostic::code(&warning).to_string(),
                 message: catalog.message(&warning),
             });
         }
