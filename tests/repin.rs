@@ -383,3 +383,153 @@ fn test_repin_stage_skips_an_untracked_lock_and_stages_the_manifest() {
 
     assert_eq!(f.staged(), ["Cargo.toml"]);
 }
+
+// ---- with local pins applied -------------------------------------------------
+
+impl Fx {
+    /// `cargo local-pins --yes` in the consumer: patch it to the checkout.
+    fn apply(&self) {
+        let search = self.search();
+        self.cmd_in(
+            &self.consumer,
+            &["--yes", "--search-path", search.to_str().unwrap()],
+        )
+        .assert()
+        .success();
+    }
+
+    fn patch_file(&self) -> PathBuf {
+        self.consumer.join(".cargo/local-pins.toml")
+    }
+
+    /// Where apply keeps the lock from before the patch.
+    fn saved_lock(&self) -> PathBuf {
+        self.consumer.join(".git/local-pins/Cargo.lock")
+    }
+
+    fn staged_lock(&self) -> String {
+        git(&self.consumer, &["show", ":Cargo.lock"])
+    }
+
+    fn lock_source_of_dep_is_git(&self) -> bool {
+        let lock = self.read("Cargo.lock");
+        let entry = lock
+            .split("[[package]]")
+            .find(|p| p.contains("name = \"dep\""))
+            .unwrap();
+        entry.contains("source = \"git+")
+    }
+}
+
+#[test]
+fn test_repin_with_local_pins_applied_commits_an_unpatched_lock_at_the_new_rev() {
+    let f = Fx::new();
+    f.apply();
+    assert!(!f.lock_source_of_dep_is_git(), "apply patched the lock");
+    let head = f.advance_pushed();
+
+    f.repin(&["--stage"]).success();
+
+    let staged = f.staged_lock();
+    assert!(staged.contains(&format!("#{head}")), "{staged}");
+    assert!(staged.contains("source = \"git+"), "unpatched: {staged}");
+    assert_eq!(
+        f.read("Cargo.lock"),
+        staged,
+        "the working lock is the staged one"
+    );
+    assert!(f.patch_file().exists(), "the patch stays applied");
+    f.cmd_in(&f.consumer, &["check"]).assert().success();
+}
+
+#[test]
+fn test_repin_with_local_pins_applied_refreshes_the_saved_lock_for_clear() {
+    let f = Fx::new();
+    f.apply();
+    let head = f.advance_unpushed();
+
+    f.repin(&[]).success();
+
+    let saved = fs::read_to_string(f.saved_lock()).unwrap();
+    assert_eq!(
+        saved,
+        f.read("Cargo.lock"),
+        "the saved lock is the new unpatched lock"
+    );
+    assert!(saved.contains(&format!("#{head}")), "{saved}");
+    f.cmd_in(&f.consumer, &["clear"]).assert().success();
+    assert!(
+        f.read("Cargo.lock").contains(&format!("#{head}")),
+        "clear restores a lock that matches the manifest"
+    );
+    assert!(f.read("Cargo.toml").contains(&head));
+}
+
+#[test]
+fn test_apply_after_repin_patches_the_lock_again_and_the_staged_lock_stays_unpatched() {
+    let f = Fx::new();
+    f.apply();
+    f.advance_pushed();
+    f.repin(&["--stage"]).success();
+
+    f.apply();
+
+    assert!(!f.lock_source_of_dep_is_git(), "re-patched");
+    assert!(f.staged_lock().contains("source = \"git+"));
+}
+
+#[test]
+fn test_repin_that_cargo_refuses_puts_everything_back_patch_and_saved_lock_included() {
+    let f = Fx::new();
+    f.apply();
+    // The new upstream commit renames the crate, so `dep` no longer resolves there.
+    fs::write(
+        f.upstream.join("Cargo.toml"),
+        "[package]\nname = \"renamed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    git(&f.upstream, &["commit", "-q", "-am", "rename"]);
+    git(&f.checkout, &["pull", "-q", "--ff-only"]);
+    let before = (
+        f.read("Cargo.toml"),
+        f.read("Cargo.lock"),
+        fs::read_to_string(f.patch_file()).unwrap(),
+        fs::read_to_string(f.saved_lock()).unwrap(),
+    );
+
+    let stderr = stderr_of(f.repin(&["--stage"]).failure());
+
+    assert!(stderr.contains(errmsg::REPIN_LOCK_FAILED), "{stderr}");
+    let after = (
+        f.read("Cargo.toml"),
+        f.read("Cargo.lock"),
+        fs::read_to_string(f.patch_file()).unwrap(),
+        fs::read_to_string(f.saved_lock()).unwrap(),
+    );
+    assert_eq!(before, after);
+    assert!(f.staged().is_empty());
+}
+
+#[test]
+fn test_repin_keeps_the_applied_checkout_among_several() {
+    let f = Fx::new();
+    clone(&f.url, &f.tmp.path().join("search/wt/dep"));
+    let search = f.search();
+    f.cmd_in(
+        &f.consumer,
+        &[
+            "--yes",
+            "--pick",
+            "dev/dep",
+            "--search-path",
+            search.to_str().unwrap(),
+        ],
+    )
+    .assert()
+    .success();
+    let head = f.advance_pushed();
+
+    f.repin(&[]).success();
+
+    assert!(f.read("Cargo.toml").contains(&head));
+}
