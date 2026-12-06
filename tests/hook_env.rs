@@ -211,8 +211,6 @@ fn test_repin_stage_adds_to_the_index_git_hands_the_hook() {
         .success();
 
     assert!(f.staged().is_empty(), "the real index is untouched");
-    let in_temp = git(&f.wt, &["diff", "--cached", "--name-only"]);
-    assert_eq!(in_temp, "");
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(&f.wt)

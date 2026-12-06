@@ -256,6 +256,12 @@ dependency, or when there is nothing to do (no config entry and no patch). So
 it never blocks a checkout or a commit, and a project nobody configured is
 left alone.
 
+Git exports `GIT_DIR` and its siblings into every hook, including in a linked
+worktree. The verbs clear them before each git call (and before running cargo),
+so each call is located only by its own directory and no `env -u GIT_DIR`
+wrapper is needed. The one they keep is `GIT_INDEX_FILE` for `--stage`, so the
+pins land in the index the commit is being made from.
+
 The verbs know nothing of any hook manager. Wire them in either of these ways.
 This repository's own `lefthook.yml` does exactly this, like any consumer.
 

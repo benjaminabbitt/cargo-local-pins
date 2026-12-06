@@ -418,7 +418,9 @@ impl View for VersionView<'_> {
 // ---- cargo -----------------------------------------------------------------
 
 fn cargo() -> Command {
-    Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+    crate::git::unlocate(Command::new(
+        std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
+    ))
 }
 
 /// The workspace root: where `.cargo/` and `.gitignore` go.
@@ -969,12 +971,7 @@ fn run_clear(voice: &Voice) -> Result<(), Failure> {
 /// checkout. None outside a git checkout.
 fn saved_lock_path(root: &Path) -> Option<PathBuf> {
     let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .output()
-            .ok()?;
+        let out = crate::git::git(root).args(args).output().ok()?;
         out.status
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -1257,9 +1254,7 @@ fn run_repin(args: &RepinArgs, voice: &Voice) -> Result<(), Failure> {
 
 /// Whether git tracks `file` (relative to `root`).
 fn git_tracks(root: &Path, file: &str) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
+    crate::git::git(root)
         .args(["ls-files", "--error-unmatch", "--", file])
         .output()
         .is_ok_and(|o| o.status.success())
@@ -1267,9 +1262,7 @@ fn git_tracks(root: &Path, file: &str) -> bool {
 
 /// `git add` exactly `files` (relative to `root`).
 fn git_add(root: &Path, files: &[String]) -> Result<(), Error> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let out = crate::git::git_staging(root)
         .args(["add", "--"])
         .args(files)
         .output()

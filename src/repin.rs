@@ -98,7 +98,6 @@ pub fn rewrite_revs(
 }
 
 use std::path::Path;
-use std::process::Command;
 
 use crate::gitremote::canonical;
 
@@ -219,12 +218,7 @@ fn upstream(path: &Path, url: &str) -> Option<(String, String)> {
 
 /// A git command's trimmed stdout, or None when it fails.
 fn git(path: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(args)
-        .output()
-        .ok()?;
+    let out = crate::git::git(path).args(args).output().ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())

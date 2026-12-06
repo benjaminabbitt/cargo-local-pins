@@ -13,6 +13,7 @@ pub mod consumer;
 pub mod deps;
 pub mod errmsg;
 pub mod error;
+pub mod git;
 pub mod gitignore;
 pub mod gitremote;
 pub mod guard;

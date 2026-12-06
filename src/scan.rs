@@ -8,7 +8,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tracing::debug;
@@ -310,9 +309,7 @@ fn label(root: &Path, path: &Path) -> String {
 
 /// Remote URLs in config order; none when git fails or there are none.
 pub(crate) fn remotes(checkout: &Path) -> Vec<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(checkout)
+    let out = crate::git::git(checkout)
         .args(["config", "--get-regexp", r"^remote\..*\.url$"])
         .output();
     let Ok(out) = out else { return Vec::new() };
@@ -325,9 +322,7 @@ pub(crate) fn remotes(checkout: &Path) -> Vec<String> {
 /// The branch checked out at `dir`, `None` when HEAD is detached or `dir` is
 /// no checkout.
 pub fn branch_of(dir: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let out = crate::git::git(dir)
         .args(["symbolic-ref", "--short", "-q", "HEAD"])
         .output()
         .ok()?;
