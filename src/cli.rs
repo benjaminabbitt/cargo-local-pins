@@ -1069,6 +1069,35 @@ impl Render for ApplyReport {
 }
 
 fn run_apply(args: &ApplyArgs, format: Format) -> Result<(), Failure> {
+    if args.reapply {
+        reapply(args);
+        return Ok(());
+    }
+    emit(format, &plan_apply(args)?)
+}
+
+/// The hook form of apply: nothing unless a patch file is already there,
+/// nothing said when it works, one line on stderr when it cannot, and never
+/// a failure (a git hook that blocks or fails is worse than a stale patch).
+fn reapply(args: &ApplyArgs) {
+    let outcome = workspace_root().map_err(Failure::from).and_then(|root| {
+        if root.join(".cargo").join(PATCH_FILE).exists() {
+            plan_apply(args).map(drop)
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(failure) = outcome {
+        let catalog = Catalog::en_us(&[EN_US, companion::EN_US]).expect("the catalogs load");
+        let message = catalog.message(&*failure.cause);
+        eprintln!(
+            "local-pins: not re-applied: {}",
+            message.split_whitespace().collect::<Vec<_>>().join(" ")
+        );
+    }
+}
+
+fn plan_apply(args: &ApplyArgs) -> Result<ApplyReport, Failure> {
     let root = workspace_root()?;
     let patch_file = root.join(".cargo").join(PATCH_FILE);
     let deps = project_git_deps(&root, &patch_file)?;
@@ -1083,10 +1112,17 @@ fn run_apply(args: &ApplyArgs, format: Format) -> Result<(), Failure> {
     };
     if deps.is_empty() {
         report.note = Some("no git dependencies: nothing to patch");
-        return emit(format, &report);
+        return Ok(report);
     }
 
-    let interactive = io::stdin().is_terminal();
+    let interactive = !args.reapply && io::stdin().is_terminal();
+    let applied = if args.reapply {
+        fs::read_to_string(&patch_file)
+            .map(|text| applied_paths(&text))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let Resolved {
         index,
         picks,
@@ -1098,7 +1134,7 @@ fn run_apply(args: &ApplyArgs, format: Format) -> Result<(), Failure> {
             names: &args.names,
             search: &args.search,
             pick: &args.pick,
-            applied: &[],
+            applied: &applied,
             prompt: interactive,
             crates_pick_repos: false,
         },
@@ -1159,7 +1195,7 @@ fn run_apply(args: &ApplyArgs, format: Format) -> Result<(), Failure> {
     report.patched.sort_by(|a, b| a.name.cmp(&b.name));
     if patches.is_empty() {
         report.note = Some("nothing to patch");
-        return emit(format, &report);
+        return Ok(report);
     }
     let text = render_patch(&patches);
     report.patch = Some(text.clone());
@@ -1168,16 +1204,16 @@ fn run_apply(args: &ApplyArgs, format: Format) -> Result<(), Failure> {
         .map(|(name, _, _)| name)
         .collect();
     if args.dry_run {
-        return emit(format, &report);
+        return Ok(report);
     }
-    if !args.yes {
+    if !args.yes && !args.reapply {
         if !interactive {
             report.dry_run = true;
             eprintln!(
                 "not a terminal: nothing written; rerun with --yes to write {}",
                 patch_file.display()
             );
-            return emit(format, &report);
+            return Ok(report);
         }
         let go = dialoguer::Confirm::new()
             .with_prompt(format!("Write {}?", patch_file.display()))
@@ -1186,7 +1222,7 @@ fn run_apply(args: &ApplyArgs, format: Format) -> Result<(), Failure> {
             .map_err(|e| io("asking", e))?;
         if !go {
             report.dry_run = true;
-            return emit(format, &report);
+            return Ok(report);
         }
     }
     let behind = write(&root, &patch_file, &text, &patches)?;
@@ -1194,7 +1230,7 @@ fn run_apply(args: &ApplyArgs, format: Format) -> Result<(), Failure> {
         row.behind_pin = behind.get(&row.name).cloned();
     }
     report.written = Some(patch_file.display().to_string());
-    emit(format, &report)
+    Ok(report)
 }
 
 /// What a command's arguments select and how they choose among checkouts.
@@ -1456,15 +1492,23 @@ fn write(
             return Err(e);
         }
     };
-    // The first patch: keep the lock from before it, for `clear`.
-    if let (None, Some(bytes), Some(saved)) = (&previous, &previous_lock, saved_lock_path(root))
-        && !saved.exists()
+    // Keep the lock from before the patch, for `clear`: the first patch's,
+    // and a later one when a checkout or merge brought in an unpatched lock.
+    if let (Some(bytes), Some(saved)) = (&previous_lock, saved_lock_path(root))
+        && ((previous.is_none() && !saved.exists()) || unpatched_for(bytes, patches))
     {
         fs::create_dir_all(saved.parent().unwrap_or(root))
             .map_err(|e| io("saving Cargo.lock", e))?;
         fs::write(&saved, bytes).map_err(|e| io("saving Cargo.lock", e))?;
     }
     Ok(behind_pin(&pinned, &resolved))
+}
+
+/// Whether `lock` still takes every patched package from git: a lock no
+/// patch has rewritten.
+fn unpatched_for(lock: &[u8], patches: &[Patch]) -> bool {
+    let from_git = locked_git_versions(&String::from_utf8_lossy(lock));
+    !patches.is_empty() && patches.iter().all(|p| from_git.contains_key(&p.name))
 }
 
 /// The packages of `resolved` (name to the checkout's version) older than
