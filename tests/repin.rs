@@ -319,6 +319,104 @@ fn test_repin_json_names_the_warning_code() {
     assert!(v["value"].get("warnings").is_none(), "{v}");
 }
 
+// ---- a repository left at two revs ---------------------------------------------
+
+impl Fx {
+    /// The consumer also depends on `mid`, a repository that pins `dep` at
+    /// the first rev itself: after a repin of `dep` the lock holds it twice.
+    /// Returns `mid`'s URL.
+    fn with_mid(&self) -> String {
+        let (mid_dir, mid_url, _) = upstream(&self.tmp.path().join("mid-upstream"), "mid");
+        let manifest = fs::read_to_string(mid_dir.join("Cargo.toml")).unwrap();
+        fs::write(
+            mid_dir.join("Cargo.toml"),
+            format!(
+                "{manifest}dep = {{ git = \"{}\", rev = \"{}\" }}\n",
+                self.url, self.first
+            ),
+        )
+        .unwrap();
+        git(&mid_dir, &["commit", "-q", "-am", "mid pins dep"]);
+        let mid_rev = git(&mid_dir, &["rev-parse", "HEAD"]);
+        let manifest = self.read("Cargo.toml");
+        fs::write(
+            self.consumer.join("Cargo.toml"),
+            format!("{manifest}mid = {{ git = \"{mid_url}\", rev = \"{mid_rev}\" }}\n"),
+        )
+        .unwrap();
+        self.cargo(&["generate-lockfile"]);
+        git(&self.consumer, &["add", "-A"]);
+        git(&self.consumer, &["commit", "-q", "-m", "mid"]);
+        mid_url
+    }
+}
+
+#[test]
+fn test_repin_warns_when_a_dependency_still_pins_the_old_rev() {
+    let f = Fx::new();
+    f.with_mid();
+    let head = f.advance_pushed();
+
+    let stderr = stderr_of(f.repin(&[]).success());
+
+    assert!(stderr.contains(errmsg::SPLIT_REVS), "{stderr}");
+    for part in ["upstream", &head, &f.first, "mid"] {
+        assert!(stderr.contains(part), "{part}: {stderr}");
+    }
+    assert!(f.read("Cargo.toml").contains(&head));
+    assert!(f.read("Cargo.lock").contains(&format!("#{head}")));
+}
+
+#[test]
+fn test_repin_says_the_split_as_an_envelope_note() {
+    let f = Fx::new();
+    f.with_mid();
+    f.advance_pushed();
+    let search = f.search();
+
+    let out = f
+        .cmd_in(
+            &f.consumer,
+            &[
+                "repin",
+                "--search-path",
+                search.to_str().unwrap(),
+                "--format",
+                "json",
+            ],
+        )
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["notes"][0]["code"], "local-pins-split-revs", "{v}");
+    assert!(v["error"].is_null(), "{v}");
+}
+
+#[test]
+fn test_repin_does_not_warn_when_the_lock_holds_one_rev() {
+    let f = Fx::new();
+    f.advance_pushed();
+
+    let stderr = stderr_of(f.repin(&[]).success());
+
+    assert!(!stderr.contains(errmsg::SPLIT_REVS), "{stderr}");
+}
+
+#[test]
+fn test_repin_dry_run_cannot_know_the_lock_and_does_not_warn() {
+    let f = Fx::new();
+    f.with_mid();
+    f.advance_pushed();
+
+    let stderr = stderr_of(f.repin(&["--dry-run"]).success());
+
+    assert!(!stderr.contains(errmsg::SPLIT_REVS), "{stderr}");
+}
+
 // ---- several checkouts -------------------------------------------------------
 
 #[test]
