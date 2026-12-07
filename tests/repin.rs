@@ -397,27 +397,39 @@ fn test_repin_moves_a_lock_that_already_holds_two_revs_of_the_repository() {
 }
 
 #[test]
-fn test_repin_warns_when_a_dependency_still_pins_the_old_rev() {
+fn test_repin_refuses_to_move_a_repo_a_dependency_still_pins_at_the_old_rev() {
     let f = Fx::new();
     f.with_mid();
     let head = f.advance_pushed();
+    let before = (f.read("Cargo.toml"), f.read("Cargo.lock"));
 
-    let stderr = stderr_of(f.repin(&[]).success());
+    let stderr = stderr_of(f.repin(&[]).code(48));
 
-    assert!(stderr.contains(errmsg::SPLIT_REVS), "{stderr}");
-    for part in ["upstream", &head, &f.first, "mid"] {
-        assert!(
-            stderr.contains(part),
-            "{part}: {stderr}\n{}",
-            f.read("Cargo.lock")
-        );
+    assert!(stderr.contains(errmsg::REPIN_WOULD_SPLIT), "{stderr}");
+    for part in ["upstream", &head, &f.first, "mid 0.1.0 (mid-upstream)"] {
+        assert!(stderr.contains(part), "{part}: {stderr}");
     }
-    assert!(f.read("Cargo.toml").contains(&head));
-    assert!(f.read("Cargo.lock").contains(&format!("#{head}")));
+    assert_eq!(before, (f.read("Cargo.toml"), f.read("Cargo.lock")));
 }
 
 #[test]
-fn test_repin_says_the_split_as_an_envelope_note() {
+fn test_repin_stage_leaves_the_pins_and_says_why_in_one_stderr_line_and_exits_zero() {
+    let f = Fx::new();
+    f.with_mid();
+    f.advance_pushed();
+    let before = (f.read("Cargo.toml"), f.read("Cargo.lock"));
+
+    let stderr = stderr_of(f.repin(&["--stage"]).success());
+
+    assert!(stderr.contains(errmsg::REPIN_WOULD_SPLIT), "{stderr}");
+    assert!(stderr.contains("mid 0.1.0 (mid-upstream)"), "{stderr}");
+    assert_eq!(stderr.trim_end().lines().count(), 1, "{stderr}");
+    assert_eq!(before, (f.read("Cargo.toml"), f.read("Cargo.lock")));
+    assert!(f.staged().is_empty());
+}
+
+#[test]
+fn test_repin_names_the_refusal_in_the_json_envelope() {
     let f = Fx::new();
     f.with_mid();
     f.advance_pushed();
@@ -435,14 +447,13 @@ fn test_repin_says_the_split_as_an_envelope_note() {
             ],
         )
         .assert()
-        .success()
+        .code(48)
         .get_output()
         .stdout
         .clone();
 
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(v["notes"][0]["code"], "local-pins-split-revs", "{v}");
-    assert!(v["error"].is_null(), "{v}");
+    assert_eq!(v["error"]["code"], "local-pins-repin-would-split", "{v}");
 }
 
 #[test]
@@ -452,7 +463,7 @@ fn test_repin_does_not_warn_when_the_lock_holds_one_rev() {
 
     let stderr = stderr_of(f.repin(&[]).success());
 
-    assert!(!stderr.contains(errmsg::SPLIT_REVS), "{stderr}");
+    assert!(!stderr.contains(errmsg::REPIN_WOULD_SPLIT), "{stderr}");
 }
 
 #[test]
@@ -463,7 +474,7 @@ fn test_repin_dry_run_cannot_know_the_lock_and_does_not_warn() {
 
     let stderr = stderr_of(f.repin(&["--dry-run"]).success());
 
-    assert!(!stderr.contains(errmsg::SPLIT_REVS), "{stderr}");
+    assert!(!stderr.contains(errmsg::REPIN_WOULD_SPLIT), "{stderr}");
 }
 
 // ---- several checkouts -------------------------------------------------------

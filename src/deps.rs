@@ -152,7 +152,7 @@ pub struct Split {
     /// Every distinct rev of it in the lock, sorted.
     pub revs: Vec<String>,
     /// The packages that depend on a rev other than the repository's new
-    /// one, as `name version`, sorted.
+    /// one, as `name version` and, for a git package, `(repository)`, sorted.
     pub holders: Vec<String>,
 }
 
@@ -193,7 +193,15 @@ pub fn lock_splits(lock: &str, moved: &BTreeMap<String, String>) -> Vec<Split> {
                         .iter()
                         .any(|d| stale.iter().any(|s| s.is_named_by(d)))
                 })
-                .map(|p| format!("{} {}", p.name, p.version))
+                .map(|p| match p.git_rev() {
+                    Some((repo, _)) => format!(
+                        "{} {} ({})",
+                        p.name,
+                        p.version,
+                        repo.rsplit('/').next().unwrap_or(&repo)
+                    ),
+                    None => format!("{} {}", p.name, p.version),
+                })
                 .collect();
             Split {
                 repo: key.to_string(),
@@ -201,6 +209,19 @@ pub fn lock_splits(lock: &str, moved: &BTreeMap<String, String>) -> Vec<Split> {
                 holders: holders.into_iter().collect(),
             }
         })
+        .collect()
+}
+
+/// The splits `after` holds among `moved` that `before` did not: a
+/// repository the lock already held at two revs is not made worse by a move.
+pub fn lock_new_splits(before: &str, after: &str, moved: &BTreeMap<String, String>) -> Vec<Split> {
+    let already: BTreeSet<String> = lock_splits(before, moved)
+        .into_iter()
+        .map(|s| s.repo)
+        .collect();
+    lock_splits(after, moved)
+        .into_iter()
+        .filter(|s| !already.contains(&s.repo))
         .collect()
 }
 
@@ -498,9 +519,20 @@ mod tests {
             vec![Split {
                 repo: "github.com/o/lib".into(),
                 revs: vec![OLD.into(), NEW.into()],
-                holders: vec!["mid 0.2.0".into()],
+                holders: vec!["mid 0.2.0 (mid)".into()],
             }]
         );
+    }
+
+    #[test]
+    fn test_new_splits_skips_a_repo_the_lock_already_held_twice_before() {
+        let moved = moved("https://github.com/o/lib", NEW);
+
+        let got = lock_new_splits(&split_lock(), &split_lock(), &moved);
+        assert!(got.is_empty(), "{got:?}");
+
+        let got = lock_new_splits(&clean_lock(), &split_lock(), &moved);
+        assert_eq!(got.len(), 1, "{got:?}");
     }
 
     #[test]

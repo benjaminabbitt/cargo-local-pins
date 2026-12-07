@@ -161,17 +161,18 @@ checkout keeps its pin.
   does not have is pinned anyway, and the lock resolves from the local
   checkout. Push the dependency before pushing this project. Judged from the
   last fetch: repin fetches nothing.
-- Warned (`local-pins-split-revs`, on stderr, exit 0): after the lock is
-  rewritten, a repository repin moved is in `Cargo.lock` at more than one rev,
-  because a dependency (angzarr, taskloom, harp, ...) still pins the old one.
-  The split is permitted, not refused: cargo builds both copies side by side,
-  and rustc fails only where a type crosses between them, but a static or
-  registry in them is duplicated without a word. The note names the
-  repository, every rev present, and the packages that depend on the old rev,
-  which is where the next bump is due. One note per such repository. It is
-  judged on the lock as it stands after the rewrite, so `--dry-run`, which
-  writes no lock, cannot give it. A split in a repository repin did not move,
-  or one that existed with nothing moved, is not reported.
+- Refused (exit 48, nothing written, `local-pins-repin-would-split`): moving
+  the pins would leave `Cargo.lock` holding a repository repin moved at more
+  than one rev, where it held it at one, because a dependency (angzarr,
+  taskloom, harp, ...) pins the old rev itself. Cargo would build both copies
+  side by side, and rustc fails where a type crosses between them. The message
+  names the repository, its revs, and the packages (crate and repository) that
+  pin the old rev: repin those first. With `--stage` the pins are left as they
+  were, the message is one stderr line, and the exit is 0, so the commit goes
+  on with the old, coherent pins. It is judged on the lock as it would be
+  written, so `--dry-run`, which writes no lock, cannot give it. A repository
+  the lock already held at two revs, or one repin did not move, is not
+  refused.
 - `cargo update` failing (exit 32, `local-pins-repin-lock-failed`) puts every
   file back.
 - `--stage` runs `git add` on exactly the files repin changed (the manifests,
@@ -338,8 +339,8 @@ document, the family's envelope, for an answer and for a failure alike:
 
 `type` names the value's schema (`Scan`, `Apply`, `Repin`, `Clear`, `Check`,
 `Version`, `ConfigShow`, `ConfigWritten`, all under `local-pins.cli.v1.`);
-`notes` holds what the command said and went on (repin's `unpushed-head` and
-`split-revs` warnings, each with its `code`); a failure is `type` and `value` null and `error` the
+`notes` holds what the command said and went on (repin's `unpushed-head`
+warning and the hook form's `repin-would-split` line, each with its `code`); a failure is `type` and `value` null and `error` the
 diagnostic (`error.code`, `error.message`, `error.ext.exit`), on stdout, with
 the exit code as usual. Not envelopes: `loadout` (yaml, as the companion
 protocol has it) and `hook pre-tool` (the host's own decision JSON).

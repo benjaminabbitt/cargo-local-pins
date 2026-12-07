@@ -27,10 +27,10 @@ pub const DIVERGED_CHECKOUT: &str = "has diverged from its remote's default bran
 pub const REPIN_LOCK_FAILED: &str = "cargo update could not move Cargo.lock to the new pins";
 /// Not an error: repin's warning on a pinned HEAD the remote lacks.
 pub const UNPUSHED_HEAD: &str = "is not pushed";
-/// Not an error: repin's warning on a repinned repository the lock holds at more than one rev.
 /// What a split's holders read when the lock shows no package depending on the old rev.
 pub const NO_HOLDERS: &str = "no package the lock shows";
-pub const SPLIT_REVS: &str = "at more than one rev";
+pub const REPIN_WOULD_SPLIT: &str =
+    "would leave Cargo.lock holding a repository at more than one rev";
 /// Not an error: the one stderr line of a hook form with no dependency to act on.
 pub const NOTHING_TO_DO: &str =
     "nothing to do: no dependency is configured for this project and no patch is applied here";

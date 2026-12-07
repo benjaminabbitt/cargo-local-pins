@@ -78,6 +78,13 @@ pub enum Error {
     RepinLockFailed {
         detail: String,
     },
+    /// Moving the pins would leave Cargo.lock holding a repository at more
+    /// than one rev, because a dependency pins the other; nothing was
+    /// changed. `splits` names each repository, its revs and who pins the
+    /// old one.
+    RepinWouldSplit {
+        splits: String,
+    },
     Io {
         what: String,
         detail: String,
@@ -95,15 +102,6 @@ pub enum Warning {
         rev: String,
         detail: String,
     },
-    /// After the repin, the lock holds a repinned repository at more than
-    /// one rev, because a dependency still pins another: cargo builds both
-    /// copies, so a type crossing between them fails to compile and a static
-    /// or registry in them is silently duplicated.
-    SplitRevs {
-        repo: String,
-        revs: String,
-        holders: String,
-    },
 }
 
 impl fmt::Display for Warning {
@@ -116,7 +114,6 @@ impl Diagnostic for Warning {
     fn code(&self) -> &str {
         match self {
             Warning::UnpushedHead { .. } => code!("unpushed-head"),
-            Warning::SplitRevs { .. } => code!("split-revs"),
         }
     }
 
@@ -126,15 +123,6 @@ impl Diagnostic for Warning {
                 ("repo", repo.as_str().into()),
                 ("rev", rev.as_str().into()),
                 ("detail", detail.as_str().into()),
-            ],
-            Warning::SplitRevs {
-                repo,
-                revs,
-                holders,
-            } => vec![
-                ("repo", repo.as_str().into()),
-                ("revs", revs.as_str().into()),
-                ("holders", holders.as_str().into()),
             ],
         }
     }
@@ -166,6 +154,7 @@ impl Diagnostic for Error {
             Error::DetachedCheckout { .. } => code!("detached-checkout"),
             Error::DivergedCheckout { .. } => code!("diverged-checkout"),
             Error::RepinLockFailed { .. } => code!("repin-lock-failed"),
+            Error::RepinWouldSplit { .. } => code!("repin-would-split"),
             Error::Io { .. } => code!("io-failed"),
         }
     }
@@ -194,6 +183,7 @@ impl Diagnostic for Error {
                 ("upstream", upstream.as_str().into()),
                 ("tip", tip.as_str().into()),
             ],
+            Error::RepinWouldSplit { splits } => vec![("splits", splits.as_str().into())],
             Error::PatchedLock { detail } => vec![("locks", detail.as_str().into())],
             Error::AmbiguousCheckout { choices } => vec![("choices", choices.as_str().into())],
             Error::UnknownPick { pick, choices } => vec![
@@ -225,6 +215,7 @@ impl ExitClass for Error {
             | Error::PatchedLock { .. }
             | Error::DirtyCheckout { .. }
             | Error::DetachedCheckout { .. }
+            | Error::RepinWouldSplit { .. }
             | Error::DivergedCheckout { .. } => Exit::REFUSED,
             Error::CargoMetadataFailed { .. }
             | Error::BadMetadata { .. }
@@ -277,6 +268,7 @@ pub fn diagnostic_samples() -> Vec<Error> {
             tip: d(),
         },
         Error::RepinLockFailed { detail: d() },
+        Error::RepinWouldSplit { splits: d() },
         Error::Io {
             what: d(),
             detail: d(),
@@ -379,6 +371,10 @@ mod tests {
                 Error::RepinLockFailed { detail: "d".into() },
                 errmsg::REPIN_LOCK_FAILED,
             ),
+            (
+                Error::RepinWouldSplit { splits: "s".into() },
+                errmsg::REPIN_WOULD_SPLIT,
+            ),
         ];
         for (e, text) in pairs {
             assert!(
@@ -408,20 +404,17 @@ mod tests {
     }
 
     #[test]
-    fn test_the_split_revs_warning_renders_from_the_catalog() {
-        let w = Warning::SplitRevs {
-            repo: "rust-support".into(),
-            revs: "aaa, bbb".into(),
-            holders: "taskloom 0.1.0".into(),
+    fn test_the_would_split_refusal_renders_from_the_catalog_and_is_refused() {
+        let e = Error::RepinWouldSplit {
+            splits: "rust-support at aaa, bbb (taskloom 0.1.0 (taskloom))".into(),
         };
 
-        let message = catalog().render(&w).unwrap();
+        let message = catalog().render(&e).unwrap();
 
-        assert_eq!(w.code(), "local-pins-split-revs");
-        assert!(message.contains(errmsg::SPLIT_REVS), "{message}");
-        for part in ["rust-support", "aaa, bbb", "taskloom 0.1.0"] {
-            assert!(message.contains(part), "{message}");
-        }
+        assert_eq!(e.code(), "local-pins-repin-would-split");
+        assert!(message.contains(errmsg::REPIN_WOULD_SPLIT), "{message}");
+        assert!(message.contains("taskloom 0.1.0"), "{message}");
+        assert_eq!(e.exit(), Exit::REFUSED);
     }
 
     #[test]

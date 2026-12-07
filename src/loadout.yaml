@@ -65,10 +65,11 @@ run:
           manifest of the workspace, and Cargo.lock) to the HEAD of a local
           checkout, chosen as apply chooses. It refuses (exit 48) a dirty,
           detached or diverged checkout, and warns (`unpushed-head`) when the
-          HEAD is not pushed, and warns (`split-revs`) when the new lock holds
-          a repinned repository at more than one rev (a dependency still pins
-          the old one): permitted, but bump that dependency too. `--dry-run`
-          writes no lock and cannot say. `--stage` `git add`s exactly the
+          HEAD is not pushed. It refuses (`repin-would-split`, exit 48) a move
+          that would leave the lock holding a repinned repository at more than
+          one rev because a dependency still pins the old one: repin that
+          dependency first (with `--stage` it leaves the pins and says so, exit
+          0). `--dry-run` writes no lock and cannot say. `--stage` `git add`s exactly the
           files it changed. With local pins applied it leaves an unpatched lock.
         - `cargo local-pins --reapply` is apply for a git hook: it acts on the
           target set (so a fresh worktree with no patch file is patched from

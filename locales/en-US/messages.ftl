@@ -19,4 +19,4 @@ detached-checkout = the checkout of { $repo } ({ $path }) is on a detached HEAD;
 diverged-checkout = the checkout of { $repo } ({ $path }) has diverged from its remote's default branch { $upstream } (tip { $tip }); reconcile them, then repin
 repin-lock-failed = cargo update could not move Cargo.lock to the new pins, and nothing was changed: { $ext_err_txt }
 unpushed-head = { $repo } { $rev } is not pushed ({ $detail }); pinned anyway, and pushing this project is refused until { $repo } is pushed
-split-revs = { $repo } is in Cargo.lock at more than one rev ({ $revs }); the old one is pulled in by { $holders }, which needs its own bump. Cargo builds both copies side by side: a type that crosses between them fails to compile, but a static or registry in them is duplicated without a word
+repin-would-split = repin changed nothing: moving the pins would leave Cargo.lock holding a repository at more than one rev, and cargo builds both copies side by side (a type that crosses between them fails to compile, a static or registry in them is duplicated): { $splits }; repin the holders first, then repin this

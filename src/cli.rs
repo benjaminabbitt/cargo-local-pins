@@ -39,7 +39,8 @@ use crate::cargo_config::{self, PATCH_FILE};
 use crate::config::Entry;
 use crate::consumer::Consumer;
 use crate::deps::{
-    GitDep, declared_git_deps, lock_specs, lock_splits, locked_git_deps, locked_git_versions,
+    GitDep, Split, declared_git_deps, lock_new_splits, lock_specs, locked_git_deps,
+    locked_git_versions,
 };
 use crate::error::{Error, Warning, io};
 use crate::gitremote::{canonical, names_repo, repo_name};
@@ -1235,27 +1236,25 @@ fn run_repin(args: &RepinArgs, voice: &Voice) -> Result<(), Failure> {
         }
         return emit(voice, &report);
     }
-    let lock = update_pins(&root, &patch_file, &edits, &packages, &local)?;
-    report.lock = lock.as_ref().map(|_| "Cargo.lock".to_string());
-    if let Some(lock) = &lock {
-        for split in lock_splits(&String::from_utf8_lossy(lock), &heads) {
-            let warning = Warning::SplitRevs {
-                repo: split
-                    .repo
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&split.repo)
-                    .to_string(),
-                revs: split.revs.join(", "),
-                holders: if split.holders.is_empty() {
-                    errmsg::NO_HOLDERS.to_string()
-                } else {
-                    split.holders.join(", ")
-                },
+    let lock = match update_pins(&root, &patch_file, &edits, &packages, &heads, &local)? {
+        Pinned::Moved(lock) => lock,
+        Pinned::WouldSplit(splits) => {
+            let refusal = Error::RepinWouldSplit {
+                splits: describe_splits(&splits),
             };
-            let _ = voice.say(Said::Notice(&warning), &mut io::stderr());
+            if !args.stage {
+                return Err(refusal.into());
+            }
+            // The hook form: the commit goes on with the old, coherent pins.
+            let _ = voice.say(Said::Notice(&refusal), &mut io::stderr());
+            report.repinned.clear();
+            if patch_file.exists() {
+                report.staged = stage_unpatched_lock(&root, &patch_file, &local)?;
+            }
+            return emit(voice, &report);
         }
-    }
+    };
+    report.lock = lock.as_ref().map(|_| "Cargo.lock".to_string());
     if args.stage {
         let mut files: Vec<String> = edits.iter().map(|(p, _, _)| relative(&root, p)).collect();
         if report.lock.is_some() && git_tracks(&root, "Cargo.lock") {
@@ -1265,6 +1264,27 @@ fn run_repin(args: &RepinArgs, voice: &Voice) -> Result<(), Failure> {
         report.staged = files;
     }
     emit(voice, &report)
+}
+
+/// What a split reads as in the refusal: the repository, its revs, and who
+/// pins the other one.
+fn describe_splits(splits: &[Split]) -> String {
+    splits
+        .iter()
+        .map(|split| {
+            let holders = if split.holders.is_empty() {
+                errmsg::NO_HOLDERS.to_string()
+            } else {
+                split.holders.join(", ")
+            };
+            format!(
+                "{} would be at {} (the old rev is pinned by {holders})",
+                split.repo.rsplit('/').next().unwrap_or(&split.repo),
+                split.revs.join(", "),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Whether git tracks `file` (relative to `root`).
@@ -1348,10 +1368,20 @@ fn relative(root: &Path, path: &Path) -> String {
         .to_string()
 }
 
+/// What `update_pins` did.
+enum Pinned {
+    /// The manifests and the lock moved; the lock's new text, when there is one.
+    Moved(Option<Vec<u8>>),
+    /// The lock would hold these repositories at more than one rev where it
+    /// held each at one: everything was put back.
+    WouldSplit(Vec<Split>),
+}
+
 /// Write the new manifests and move Cargo.lock to them with `cargo update
 /// -p` for each repinned package, resolving a repository from its local
 /// checkout when it has commits its remote lacks. Everything is put back
-/// when cargo refuses. Returns the lock's new text when there is a lock.
+/// when cargo refuses, or when the new lock would split a repository in
+/// `moved` (canonical key to its new rev) that the old one held at one rev.
 ///
 /// With local pins applied the lock must come out unpatched: the update runs
 /// from the lock saved before the patch (`apply` keeps it for `clear`) with
@@ -1365,14 +1395,15 @@ fn update_pins(
     patch_file: &Path,
     edits: &[(PathBuf, Vec<u8>, String)],
     packages: &BTreeMap<String, BTreeSet<String>>,
+    moved: &BTreeMap<String, String>,
     local: &[(String, PathBuf)],
-) -> Result<Option<Vec<u8>>, Error> {
+) -> Result<Pinned, Error> {
     let lock = root.join("Cargo.lock");
     let lock_before = fs::read(&lock).ok();
     let patch_before = fs::read(patch_file).ok();
     let saved = saved_lock_path(root).filter(|_| patch_before.is_some());
     let saved_before = saved.as_ref().and_then(|p| fs::read(p).ok());
-    let put_back = |why: Error| {
+    let restore_all = || {
         for (path, old, _) in edits {
             let _ = fs::write(path, old);
         }
@@ -1381,13 +1412,16 @@ fn update_pins(
         if let Some(saved) = &saved {
             let _ = restore(saved, saved_before.as_deref());
         }
+    };
+    let put_back = |why: Error| {
+        restore_all();
         why
     };
     for (path, _, new) in edits {
         fs::write(path, new).map_err(|e| put_back(io("writing a manifest", e)))?;
     }
     if lock_before.is_none() {
-        return Ok(None);
+        return Ok(Pinned::Moved(None));
     }
     if patch_before.is_some() {
         if let Some(unpatched) = &saved_before {
@@ -1417,13 +1451,20 @@ fn update_pins(
             .map_err(&put_back)?;
     }
     let new_lock = fs::read(&lock).ok();
+    if let Some(after) = &new_lock {
+        let splits = lock_new_splits(&lock_text, &String::from_utf8_lossy(after), moved);
+        if !splits.is_empty() {
+            restore_all();
+            return Ok(Pinned::WouldSplit(splits));
+        }
+    }
     if let Some(patch) = &patch_before {
         fs::write(patch_file, patch).map_err(|e| io("putting the patch file back", e))?;
     }
     if let (Some(saved), Some(new_lock), true) = (&saved, &new_lock, saved_before.is_some()) {
         fs::write(saved, new_lock).map_err(|e| io("saving Cargo.lock", e))?;
     }
-    Ok(new_lock)
+    Ok(Pinned::Moved(new_lock))
 }
 
 /// `cargo update <args>` in `root`, resolving a repository from its local
