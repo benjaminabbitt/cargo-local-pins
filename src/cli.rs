@@ -2337,9 +2337,23 @@ fn config_edits(root: &Path) -> Result<Vec<(&'static str, PathBuf, String)>, Err
     Ok(edits)
 }
 
+/// Make the edits, and say in one line which tracked files they changed: the
+/// edit shows in `git status` of a repository that never asked for it.
 fn ensure_include_and_ignore(root: &Path) -> Result<(), Error> {
+    let mut edited_tracked: Vec<&str> = Vec::new();
     for (name, path, text) in config_edits(root)? {
+        let tracked = path.exists() && git_tracks(root, name);
         fs::write(&path, text).map_err(|e| io(&format!("writing {name}"), e))?;
+        if tracked {
+            edited_tracked.push(name);
+        }
+    }
+    if !edited_tracked.is_empty() {
+        eprintln!(
+            "local-pins: {}: {}",
+            errmsg::EDITED_TRACKED,
+            edited_tracked.join(", ")
+        );
     }
     Ok(())
 }

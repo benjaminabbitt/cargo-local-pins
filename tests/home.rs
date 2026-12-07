@@ -458,7 +458,9 @@ fn test_a_fresh_worktree_reapply_applies_the_configs_set_through_pairing() {
     // post-checkout in the new worktree: no patch file yet.
     let done = f.cmd(&wt, &["--reapply"]).assert().success();
 
-    assert_eq!(stderr_of(&done), "");
+    let err = stderr_of(&done);
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(err.contains(".gitignore"), "{err}");
     let patch = f.read(&wt, ".cargo/local-pins.toml");
     let paired = f.checkout("dep/feature-x");
     let paired = paired.canonicalize().unwrap();
@@ -511,6 +513,42 @@ fn test_reapply_with_nothing_configured_and_no_patch_says_so_in_one_line() {
     assert_eq!(err.lines().count(), 1, "{err}");
     assert!(err.contains("nothing to do"), "{err}");
     assert!(!f.consumer.join(".cargo/local-pins.toml").exists());
+}
+
+#[test]
+fn test_reapply_names_in_one_line_each_tracked_file_it_edited() {
+    let f = Fx::new();
+    f.config("[local.\"*\"]\ndep = \"dep/main\"\n");
+    fs::create_dir_all(f.consumer.join(".cargo")).unwrap();
+    fs::write(f.consumer.join(".cargo/config.toml"), "[build]\n").unwrap();
+    git(&f.consumer, &["add", "-A"]);
+    git(&f.consumer, &["commit", "-q", "-m", "cargo config"]);
+
+    let done = f.cmd(&f.consumer, &["--reapply"]).assert().success();
+
+    let err = stderr_of(&done);
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(err.contains(".cargo/config.toml"), "{err}");
+    assert!(err.contains(".gitignore"), "{err}");
+    let edited = git(&f.consumer, &["diff", "--name-only"]);
+    assert!(edited.contains(".gitignore"), "the edit is kept: {edited}");
+}
+
+#[test]
+fn test_reapply_says_nothing_of_a_file_it_created_or_left_alone() {
+    let f = Fx::new();
+    f.config("[local.\"*\"]\ndep = \"dep/main\"\n");
+    fs::write(
+        f.consumer.join(".gitignore"),
+        "target\n/.cargo/local-pins.toml\n",
+    )
+    .unwrap();
+    git(&f.consumer, &["commit", "-q", "-am", "ignore the patch"]);
+
+    let done = f.cmd(&f.consumer, &["--reapply"]).assert().success();
+
+    assert_eq!(stderr_of(&done), "");
+    assert!(f.consumer.join(".cargo/config.toml").exists());
 }
 
 #[test]
@@ -818,7 +856,9 @@ fn test_hooks_still_work_with_no_root_set() {
 
     let done = f.cmd(&f.consumer, &["--reapply"]).assert().success();
 
-    assert_eq!(stderr_of(&done), "", "no `unset` line");
+    let err = stderr_of(&done);
+    assert!(!err.contains("unset"), "no `unset` line: {err}");
+    assert_eq!(err.lines().count(), 1, "only the tracked-edit line: {err}");
     assert!(f.consumer.join(".cargo/local-pins.toml").exists());
 }
 

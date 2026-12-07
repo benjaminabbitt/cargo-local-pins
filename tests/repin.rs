@@ -731,12 +731,15 @@ impl Fx {
 }
 
 #[test]
-fn test_reapply_with_no_patch_file_applies_the_configs_set_and_says_nothing() {
+fn test_reapply_with_no_patch_file_applies_the_configs_set_and_says_only_what_it_edited() {
     let f = Fx::new();
 
     let out = f.reapply(&[]).success().get_output().clone();
 
-    assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(err.contains(".gitignore"), "{err}");
     assert!(f.patch_file().exists(), "a fresh worktree gets its pins");
 }
 

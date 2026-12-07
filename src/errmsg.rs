@@ -34,6 +34,8 @@ pub const SPLIT_REVS: &str = "at more than one rev";
 /// Not an error: the one stderr line of a hook form with no dependency to act on.
 pub const NOTHING_TO_DO: &str =
     "nothing to do: no dependency is configured for this project and no patch is applied here";
+/// Not an error: the stderr line naming the tracked files apply edited.
+pub const EDITED_TRACKED: &str = "edited tracked files (commit them or revert)";
 /// Not an error: the stderr line of a hook form that skipped a dependency.
 pub const SKIPPED_AMBIGUOUS: &str =
     "several checkouts match: pick one with --pick, `config add`, or pair a branch";
