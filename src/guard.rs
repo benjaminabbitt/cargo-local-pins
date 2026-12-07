@@ -189,7 +189,7 @@ pub struct GitStep {
 }
 
 /// The `git commit` / `git push` steps of `command`, run from `cwd`. Each
-/// `&&`, `||`, `;`, `|` or newline separated part is read on its own, in
+/// `&&`, `||`, `;`, `|`, `&` or newline separated part is read on its own, in
 /// order, and a part that does not split as shell words is skipped.
 ///
 /// The directory is carried across parts as the shell would: `cd` and
@@ -214,7 +214,8 @@ enum Token {
     Close,
 }
 
-/// Split `command` at `&&`, `||`, `;`, `|` and newline (blind to quotes, so a
+/// Split `command` at `&&`, `||`, `;`, `|`, a lone `&` (not a redirect's, as
+/// in `2>&1` or `&>`) and newline (blind to quotes, so a
 /// separator inside quotes over-matches: that costs a check, never a missed
 /// one) and at parentheses outside quotes.
 fn tokens(command: &str) -> Vec<Token> {
@@ -231,6 +232,9 @@ fn tokens(command: &str) -> Vec<Token> {
                 chars.next();
                 flush(&mut part, &mut out);
                 quote = None;
+            }
+            '&' if quote.is_none() && !part.ends_with(['>', '<']) && chars.peek() != Some(&'>') => {
+                flush(&mut part, &mut out);
             }
             ';' | '|' | '\n' => {
                 flush(&mut part, &mut out);
@@ -352,12 +356,19 @@ fn git_steps_in(command: &str, cwd: &Path, home: Option<&Path>) -> Vec<GitStep> 
     steps
 }
 
+/// Shell words that can lead a part without being its command: the part
+/// after `then`, `do`, `{` or `!` is the command, and `if`, `while` and
+/// `until` lead a condition that is one.
+const LEADING_KEYWORDS: [&str; 12] = [
+    "{", "}", "if", "then", "elif", "else", "fi", "do", "done", "while", "until", "!",
+];
+
 /// The index and program name of the command in `words`, past any leading
-/// `NAME=value` assignments.
+/// keywords and `NAME=value` assignments.
 fn command_word(words: &[String]) -> Option<(usize, &str)> {
-    let i = words
-        .iter()
-        .position(|w| !w.contains('=') || w.starts_with('-'))?;
+    let i = words.iter().position(|w| {
+        !LEADING_KEYWORDS.contains(&w.as_str()) && (!w.contains('=') || w.starts_with('-'))
+    })?;
     let program = Path::new(&words[i]).file_name()?.to_str()?;
     Some((i, program))
 }
@@ -639,6 +650,52 @@ mod tests {
             steps("cd a && git commit -m \"fix (x) now\""),
             [("/w/a".into(), vec![Place::Staged])]
         );
+    }
+
+    #[test]
+    fn test_git_steps_reads_past_a_brace_group() {
+        assert_eq!(dirs("{ cd x; git commit -m m; }"), ["/w/x"]);
+        assert_eq!(dirs("{ git push; } && git push"), ["/w", "/w"]);
+    }
+
+    #[test]
+    fn test_git_steps_reads_past_if_then_elif_else_fi() {
+        assert_eq!(
+            steps("if cd x; then git commit -qam m; fi"),
+            [("/w/x".into(), vec![Place::Staged, Place::WorkTree])]
+        );
+        assert_eq!(
+            dirs("if false; then :; elif true; then git push; fi"),
+            ["/w"]
+        );
+        assert_eq!(dirs("if false; then :; else cd a; git push; fi"), ["/w/a"]);
+    }
+
+    #[test]
+    fn test_git_steps_reads_past_loops() {
+        assert_eq!(dirs("while true; do cd a; git push; done"), ["/w/a"]);
+        assert_eq!(dirs("until false; do git push; done"), ["/w"]);
+        assert_eq!(dirs("for f in a; do git push; done"), ["/w"]);
+    }
+
+    #[test]
+    fn test_git_steps_reads_past_negation_and_assignments() {
+        assert_eq!(dirs("! git push"), ["/w"]);
+        assert_eq!(dirs("if FOO=1 git push; then :; fi"), ["/w"]);
+    }
+
+    #[test]
+    fn test_git_steps_treats_a_single_ampersand_as_a_separator() {
+        assert_eq!(dirs("true & git push"), ["/w"]);
+        assert_eq!(dirs("cd a & git push"), ["/w/a"]);
+        assert_eq!(dirs("git push &"), ["/w"]);
+    }
+
+    #[test]
+    fn test_git_steps_ampersand_in_a_redirect_is_not_a_separator() {
+        assert_eq!(dirs("cd a 2>&1 && git push"), ["/w/a"]);
+        assert_eq!(dirs("cd a &>/dev/null && git push"), ["/w/a"]);
+        assert_eq!(dirs("git push >&2"), ["/w"]);
     }
 
     #[test]

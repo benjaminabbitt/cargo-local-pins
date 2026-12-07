@@ -271,6 +271,18 @@ fn test_hook_allows_a_commit_after_cd_into_a_clean_checkout() {
 }
 
 #[test]
+fn test_hook_denies_a_commit_inside_an_if_after_cd_into_the_patched_checkout() {
+    let f = Fx::new();
+    f.apply();
+    let cmd = format!(
+        "if cd {}; then git commit -qam wip; fi",
+        f.consumer.display()
+    );
+
+    assert!(denied(&f.hook(&cmd, f.tmp.path())).is_some());
+}
+
+#[test]
 fn test_hook_with_an_unreadable_payload_allows() {
     let f = Fx::new();
 
