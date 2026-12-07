@@ -38,7 +38,9 @@ use tracing::info;
 use crate::cargo_config::{self, PATCH_FILE};
 use crate::config::Entry;
 use crate::consumer::Consumer;
-use crate::deps::{GitDep, declared_git_deps, lock_splits, locked_git_deps, locked_git_versions};
+use crate::deps::{
+    GitDep, declared_git_deps, lock_specs, lock_splits, locked_git_deps, locked_git_versions,
+};
 use crate::error::{Error, Warning, io};
 use crate::gitremote::{canonical, names_repo, repo_name};
 use crate::guard::{self, Place};
@@ -1197,7 +1199,7 @@ fn run_repin(args: &RepinArgs, voice: &Voice) -> Result<(), Failure> {
 
     // The new text of every manifest that pins one of them.
     let mut edits: Vec<(PathBuf, Vec<u8>, String)> = Vec::new();
-    let mut packages: BTreeSet<String> = BTreeSet::new();
+    let mut packages: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for manifest in &manifests {
         let old = fs::read_to_string(manifest).map_err(|e| io("reading a manifest", e))?;
         let (new, changes) = repin::rewrite_revs(&old, |url| heads.get(&canonical(url)?).cloned())
@@ -1205,7 +1207,10 @@ fn run_repin(args: &RepinArgs, voice: &Voice) -> Result<(), Failure> {
                 detail: format!("{}: {e}", manifest.display()),
             })?;
         for c in changes {
-            packages.insert(c.package.clone());
+            packages
+                .entry(c.package.clone())
+                .or_default()
+                .insert(c.old.clone());
             report.repinned.push(RepinRow {
                 file: relative(&root, manifest),
                 package: c.package,
@@ -1359,7 +1364,7 @@ fn update_pins(
     root: &Path,
     patch_file: &Path,
     edits: &[(PathBuf, Vec<u8>, String)],
-    packages: &BTreeSet<String>,
+    packages: &BTreeMap<String, BTreeSet<String>>,
     local: &[(String, PathBuf)],
 ) -> Result<Option<Vec<u8>>, Error> {
     let lock = root.join("Cargo.lock");
@@ -1390,9 +1395,17 @@ fn update_pins(
         }
         fs::remove_file(patch_file).map_err(|e| put_back(io("setting the patch file aside", e)))?;
     }
+    // Named by full package id where the lock holds the package at two revs:
+    // a bare name is ambiguous to cargo then.
+    let lock_bytes = fs::read(&lock).unwrap_or_default();
+    let lock_text = String::from_utf8_lossy(&lock_bytes);
+    let specs: Vec<String> = packages
+        .iter()
+        .flat_map(|(name, old_revs)| lock_specs(&lock_text, name, old_revs))
+        .collect();
     let mut by_name: Vec<&str> = Vec::new();
-    for name in packages {
-        by_name.extend(["-p", name]);
+    for spec in &specs {
+        by_name.extend(["-p", spec]);
     }
     // A dependency added since the lock was written is not in it and `-p`
     // cannot name it: resolve the workspace for its manifests, then retry.

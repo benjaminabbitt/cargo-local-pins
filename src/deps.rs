@@ -107,6 +107,43 @@ pub fn locked_git_versions(lock: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// The `cargo update -p` specs that name `package` in `lock`: the bare name
+/// when the lock holds it once, else the full package id of each git entry
+/// pinned at one of `old_revs` (`git+URL?rev=REV#name@version`, as cargo's
+/// own ambiguity help spells it). A bare name is cargo-ambiguous once the
+/// lock holds the package at two revs. With several entries and none at an
+/// old rev, the bare name is returned and cargo's refusal stands.
+pub fn lock_specs(lock: &str, package: &str, old_revs: &BTreeSet<String>) -> Vec<String> {
+    let bare = vec![package.to_string()];
+    let Ok(doc) = lock.parse::<toml_edit::DocumentMut>() else {
+        return bare;
+    };
+    let entries: Vec<LockedPackage> = doc
+        .get("package")
+        .and_then(|p| p.as_array_of_tables())
+        .into_iter()
+        .flatten()
+        .filter_map(LockedPackage::read)
+        .filter(|p| p.name == package)
+        .collect();
+    if entries.len() < 2 {
+        return bare;
+    }
+    let specs: Vec<String> = entries
+        .iter()
+        .filter_map(|p| {
+            let source = p.source.as_deref()?.strip_prefix("git+")?;
+            let (url_rev, sha) = source.split_once('#')?;
+            let pinned = url_rev.split_once("?rev=").map(|(_, r)| r);
+            let old = old_revs
+                .iter()
+                .any(|o| !o.is_empty() && (pinned == Some(o) || sha.starts_with(o.as_str())));
+            old.then(|| format!("git+{url_rev}#{}@{}", p.name, p.version))
+        })
+        .collect();
+    if specs.is_empty() { bare } else { specs }
+}
+
 /// A repository a `Cargo.lock` holds at more than one rev.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Split {
@@ -225,6 +262,19 @@ impl LockedPackage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_lock_specs_names_the_old_rev_entry_in_full_when_the_lock_holds_two() {
+        let lock = "[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\nsource = \"git+https://h/r?rev=aaa111#aaa111ffff\"\n\n\
+                    [[package]]\nname = \"dep\"\nversion = \"0.1.0\"\nsource = \"git+https://h/r?rev=bbb222#bbb222ffff\"\n";
+        let old: BTreeSet<String> = ["aaa111".to_string()].into();
+        assert_eq!(
+            lock_specs(lock, "dep", &old),
+            ["git+https://h/r?rev=aaa111#dep@0.1.0"]
+        );
+        assert_eq!(lock_specs(lock, "dep", &BTreeSet::new()), ["dep"]);
+        assert_eq!(lock_specs(lock, "other", &old), ["other"]);
+    }
 
     fn metadata(sources: &[(&str, Option<&str>)]) -> String {
         let packages: Vec<_> = sources

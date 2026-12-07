@@ -68,7 +68,12 @@ impl Fx {
 
     /// A new commit upstream, fast-forwarded into the checkout: pushed.
     fn advance_pushed(&self) -> String {
-        fs::write(self.upstream.join("NEWS"), "pushed\n").unwrap();
+        let before = git(&self.upstream, &["rev-parse", "HEAD"]);
+        fs::write(
+            self.upstream.join("NEWS"),
+            format!("pushed after {before}\n"),
+        )
+        .unwrap();
         git(&self.upstream, &["add", "NEWS"]);
         git(&self.upstream, &["commit", "-q", "-m", "news"]);
         git(&self.checkout, &["pull", "-q", "--ff-only"]);
@@ -349,6 +354,46 @@ impl Fx {
         git(&self.consumer, &["commit", "-q", "-m", "mid"]);
         mid_url
     }
+}
+
+#[test]
+fn test_repin_moves_a_lock_that_already_holds_two_revs_of_the_repository() {
+    let f = Fx::new();
+    // `mid` pins `dep` at a second rev, so the lock holds `dep` twice before
+    // the repin: a bare `-p dep` is ambiguous to cargo.
+    let second = f.advance_pushed();
+    let (mid_dir, mid_url, _) = upstream(&f.tmp.path().join("mid-upstream"), "mid");
+    let manifest = fs::read_to_string(mid_dir.join("Cargo.toml")).unwrap();
+    fs::write(
+        mid_dir.join("Cargo.toml"),
+        format!(
+            "{manifest}dep = {{ git = \"{}\", rev = \"{second}\" }}\n",
+            f.url
+        ),
+    )
+    .unwrap();
+    git(&mid_dir, &["commit", "-q", "-am", "mid pins dep"]);
+    let mid_rev = git(&mid_dir, &["rev-parse", "HEAD"]);
+    let manifest = f.read("Cargo.toml");
+    fs::write(
+        f.consumer.join("Cargo.toml"),
+        format!("{manifest}mid = {{ git = \"{mid_url}\", rev = \"{mid_rev}\" }}\n"),
+    )
+    .unwrap();
+    f.cargo(&["generate-lockfile"]);
+    git(&f.consumer, &["add", "-A"]);
+    git(&f.consumer, &["commit", "-q", "-m", "mid"]);
+    let lock = f.read("Cargo.lock");
+    assert!(lock.contains(&format!("#{}", f.first)) && lock.contains(&format!("#{second}")));
+    let third = f.advance_pushed();
+
+    let stderr = stderr_of(f.repin(&[]).success());
+
+    assert!(f.read("Cargo.toml").contains(&third), "{stderr}");
+    let lock = f.read("Cargo.lock");
+    assert!(lock.contains(&format!("#{third}")), "{lock}");
+    assert!(!lock.contains(&format!("#{}", f.first)), "{lock}");
+    assert!(lock.contains(&format!("#{second}")), "{lock}");
 }
 
 #[test]
