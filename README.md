@@ -289,15 +289,19 @@ post-commit:
 post-checkout:
   commands:
     reapply:
-      run: cargo local-pins --reapply
+      # {3} is 1 for a branch checkout, 0 for a file checkout (`git restore`,
+      # `git checkout -- <file>`), which must not re-patch what it just restored.
+      run: '[ "{3}" = 1 ] || exit 0; cargo local-pins --reapply'
 post-merge:
   commands:
     reapply:
       run: cargo local-pins --reapply
 ```
 
-then `lefthook install`. (Git runs post-checkout for a file checkout too; the
-manual script below skips those, which costs a cargo run each.)
+then `lefthook install`. Git runs post-checkout for a file checkout too, and
+both forms skip it: reapplying there would re-patch the very `Cargo.lock` a
+`git restore` just put back, so a merge or `git worktree remove` then refuses
+the tree as modified.
 
 ### Without lefthook
 
