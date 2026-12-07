@@ -152,6 +152,68 @@ fn test_check_after_clear_passes() {
     f.local_pins(&["check"]).success();
 }
 
+/// A repo whose root workspace member is named `dep`, while a sibling
+/// manifest elsewhere in the repo declares a git dependency named `dep`. The
+/// lock is the unpatched one cargo writes: the member has no `source`.
+fn member_sharing_a_pinned_name(tmp: &TempDir) -> PathBuf {
+    let dir = common::repo(&tmp.path().join("ws"), &[]);
+    common::lib_crate(&dir, "dep");
+    std::fs::create_dir_all(dir.join("other/src")).unwrap();
+    std::fs::write(
+        dir.join("other/Cargo.toml"),
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\ndep = { git = \"file:///nowhere\", rev = \"abc\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-q", "-m", "init"]);
+    dir
+}
+
+#[test]
+fn test_check_workspace_member_sharing_a_pinned_name_passes() {
+    let tmp = TempDir::new().unwrap();
+    let dir = member_sharing_a_pinned_name(&tmp);
+
+    Command::cargo_bin("cargo-local-pins")
+        .unwrap()
+        .current_dir(&dir)
+        .env("XDG_CONFIG_HOME", tmp.path().join("xdg"))
+        .args(["local-pins", "--format", "text", "check"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn test_hook_allows_commit_of_a_lock_holding_a_member_sharing_a_pinned_name() {
+    let tmp = TempDir::new().unwrap();
+    let dir = member_sharing_a_pinned_name(&tmp);
+    std::fs::write(dir.join("touch"), "x").unwrap();
+    git(&dir, &["add", "touch"]);
+
+    let payload = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "git commit -m x" },
+        "cwd": dir,
+    });
+    let out = Command::cargo_bin("ctxloom-companion-local-pins")
+        .unwrap()
+        .current_dir(tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path().join("xdg"))
+        .args(["hook", "pre-tool"])
+        .write_stdin(payload.to_string())
+        .output()
+        .unwrap();
+
+    assert_eq!(denied(&String::from_utf8_lossy(&out.stdout)), None);
+}
+
 #[test]
 fn test_check_reports_json_off_a_terminal() {
     let f = Fx::new();

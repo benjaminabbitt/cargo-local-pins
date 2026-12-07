@@ -81,6 +81,15 @@ pub fn manifest_git_names(manifest: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// The name a manifest gives its own package; none for a virtual manifest.
+pub fn manifest_package_name(manifest: &str) -> Option<String> {
+    let doc = manifest.parse::<toml_edit::DocumentMut>().ok()?;
+    doc.get("package")?
+        .get("name")?
+        .as_str()
+        .map(str::to_string)
+}
+
 /// The `declared` git packages `lock` holds with no git source: what a
 /// local-pins patch leaves behind. A declared package the lock does not
 /// hold at all (not yet resolved) is no problem.
@@ -149,10 +158,20 @@ pub fn check(dir: &Path, places: &[Place]) -> Result<(), Error> {
         return Ok(());
     };
     let top = PathBuf::from(top.trim());
-    let declared: BTreeSet<String> = tracked(&top, "Cargo.toml")
+    let manifests: Vec<String> = tracked(&top, "Cargo.toml")
         .iter()
         .filter_map(|m| std::fs::read_to_string(top.join(m)).ok())
-        .flat_map(|m| manifest_git_names(&m))
+        .collect();
+    // A path crate of this repo has no git source in the lock either way; it
+    // is the repo's own, never a git dependency a patch resolved from a path.
+    let own: BTreeSet<String> = manifests
+        .iter()
+        .filter_map(|m| manifest_package_name(m))
+        .collect();
+    let declared: BTreeSet<String> = manifests
+        .iter()
+        .flat_map(|m| manifest_git_names(m))
+        .filter(|n| !own.contains(n))
         .collect();
     if declared.is_empty() {
         return Ok(());
@@ -503,6 +522,16 @@ mod tests {
             manifest_git_names(manifest),
             names(&["a", "b", "c", "d", "e", "real"])
         );
+    }
+
+    #[test]
+    fn test_manifest_package_name_reads_the_package_table() {
+        assert_eq!(
+            manifest_package_name("[package]\nname = \"me\"\n"),
+            Some("me".to_string())
+        );
+        assert_eq!(manifest_package_name("[workspace]\nmembers = []\n"), None);
+        assert_eq!(manifest_package_name("[package"), None);
     }
 
     #[test]
