@@ -1226,7 +1226,7 @@ fn run_repin(args: &RepinArgs, voice: &Voice) -> Result<(), Failure> {
         // So the index gets the unpatched lock even when no pin moves; the
         // working lock stays patched, for building.
         if args.stage && patch_file.exists() {
-            report.staged = stage_unpatched_lock(&root)?;
+            report.staged = stage_unpatched_lock(&root, &patch_file, &local)?;
         }
         return emit(voice, &report);
     }
@@ -1270,16 +1270,22 @@ fn git_tracks(root: &Path, file: &str) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-/// Put the saved unpatched Cargo.lock into the index in place of the working
-/// one, which stays as it is. Returns the file staged, none when git does not
+/// Put the saved unpatched Cargo.lock, resolved again for the manifests as
+/// they are now, into the index in place of the working one, which stays as
+/// it is. Returns the file staged, none when git does not
 /// track Cargo.lock or no unpatched lock was saved.
-fn stage_unpatched_lock(root: &Path) -> Result<Vec<String>, Error> {
+fn stage_unpatched_lock(
+    root: &Path,
+    patch_file: &Path,
+    local: &[(String, PathBuf)],
+) -> Result<Vec<String>, Error> {
     let Some(saved) = saved_lock_path(root).filter(|p| p.exists()) else {
         return Ok(Vec::new());
     };
     if !git_tracks(root, "Cargo.lock") {
         return Ok(Vec::new());
     }
+    refresh_saved_lock(root, patch_file, &saved, local)?;
     let git_out = |mut cmd: std::process::Command, what: &str| -> Result<String, Error> {
         let out = cmd.output().map_err(|e| io(what, e))?;
         if out.status.success() {
@@ -1384,11 +1390,34 @@ fn update_pins(
         }
         fs::remove_file(patch_file).map_err(|e| put_back(io("setting the patch file aside", e)))?;
     }
-    let mut cmd = cargo();
-    cmd.current_dir(root).arg("update");
+    let mut by_name: Vec<&str> = Vec::new();
     for name in packages {
-        cmd.args(["-p", name]);
+        by_name.extend(["-p", name]);
     }
+    // A dependency added since the lock was written is not in it and `-p`
+    // cannot name it: resolve the workspace for its manifests, then retry.
+    // Not first: that would add the new rev beside the old and make a
+    // package that other crates still hold at the old rev ambiguous for `-p`.
+    if update_lock(root, local, &by_name).is_err() {
+        update_failure(update_lock(root, local, &["--workspace"]))
+            .and_then(|()| update_failure(update_lock(root, local, &by_name)))
+            .map_err(&put_back)?;
+    }
+    let new_lock = fs::read(&lock).ok();
+    if let Some(patch) = &patch_before {
+        fs::write(patch_file, patch).map_err(|e| io("putting the patch file back", e))?;
+    }
+    if let (Some(saved), Some(new_lock), true) = (&saved, &new_lock, saved_before.is_some()) {
+        fs::write(saved, new_lock).map_err(|e| io("saving Cargo.lock", e))?;
+    }
+    Ok(new_lock)
+}
+
+/// `cargo update <args>` in `root`, resolving a repository from its local
+/// checkout when it has commits its remote lacks. The error is cargo's stderr.
+fn update_lock(root: &Path, local: &[(String, PathBuf)], args: &[&str]) -> Result<(), String> {
+    let mut cmd = cargo();
+    cmd.current_dir(root).arg("update").args(args);
     // libgit2 ignores `insteadOf`; the git CLI honours it.
     cmd.env("CARGO_NET_GIT_FETCH_WITH_CLI", "true");
     let first: usize = std::env::var("GIT_CONFIG_COUNT")
@@ -1403,22 +1432,43 @@ fn update_pins(
         cmd.env(format!("GIT_CONFIG_VALUE_{}", first + i), url);
     }
     cmd.env("GIT_CONFIG_COUNT", (first + local.len()).to_string());
-    let out = cmd
-        .output()
-        .map_err(|e| put_back(io("running cargo update", e)))?;
-    if !out.status.success() {
-        return Err(put_back(Error::RepinLockFailed {
-            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        }));
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
     }
-    let new_lock = fs::read(&lock).ok();
-    if let Some(patch) = &patch_before {
-        fs::write(patch_file, patch).map_err(|e| io("putting the patch file back", e))?;
-    }
-    if let (Some(saved), Some(new_lock), true) = (&saved, &new_lock, saved_before.is_some()) {
-        fs::write(saved, new_lock).map_err(|e| io("saving Cargo.lock", e))?;
-    }
-    Ok(new_lock)
+}
+
+fn update_failure(result: Result<(), String>) -> Result<(), Error> {
+    result.map_err(|detail| Error::RepinLockFailed { detail })
+}
+
+/// Resolve the saved unpatched lock again for the manifests as they are now
+/// (dependencies added or removed since it was saved), with the patch file set
+/// aside so cargo resolves the pins and not the checkouts, and keep the result
+/// as the saved lock. The working lock and the patch file are put back as they
+/// were, whatever the outcome.
+fn refresh_saved_lock(
+    root: &Path,
+    patch_file: &Path,
+    saved: &Path,
+    local: &[(String, PathBuf)],
+) -> Result<(), Error> {
+    let lock = root.join("Cargo.lock");
+    let lock_before = fs::read(&lock).ok();
+    let patch_before = fs::read(patch_file).ok();
+    let unpatched = fs::read(saved).map_err(|e| io("reading the saved Cargo.lock", e))?;
+    let resolved = fs::write(&lock, &unpatched)
+        .map_err(|e| io("writing Cargo.lock", e))
+        .and_then(|()| {
+            fs::remove_file(patch_file).map_err(|e| io("setting the patch file aside", e))
+        })
+        .and_then(|()| update_failure(update_lock(root, local, &["--workspace"])))
+        .and_then(|()| fs::read(&lock).map_err(|e| io("reading Cargo.lock", e)));
+    let _ = restore(&lock, lock_before.as_deref());
+    let _ = restore(patch_file, patch_before.as_deref());
+    fs::write(saved, resolved?).map_err(|e| io("saving Cargo.lock", e))
 }
 
 // ---- apply: what to patch ----------------------------------------------------

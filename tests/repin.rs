@@ -589,6 +589,80 @@ fn test_apply_after_repin_patches_the_lock_again_and_the_staged_lock_stays_unpat
     assert!(f.staged_lock().contains("source = \"git+"));
 }
 
+impl Fx {
+    /// A path dependency `extra` added to the consumer's manifest.
+    fn add_path_dep(&self) {
+        common::lib_crate(&self.consumer.join("extra"), "extra");
+        let manifest = self.read("Cargo.toml");
+        fs::write(
+            self.consumer.join("Cargo.toml"),
+            format!("{manifest}extra = {{ path = \"extra\" }}\n"),
+        )
+        .unwrap();
+    }
+
+    fn remove_path_dep(&self) {
+        let manifest = self.read("Cargo.toml");
+        let kept: String = manifest
+            .lines()
+            .filter(|l| !l.starts_with("extra"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        fs::write(self.consumer.join("Cargo.toml"), kept).unwrap();
+    }
+}
+
+#[test]
+fn test_repin_stage_with_a_dependency_added_while_patched_stages_a_lock_that_has_it() {
+    let f = Fx::new();
+    f.apply();
+    f.add_path_dep();
+
+    f.repin(&["--stage"]).success();
+
+    let staged = f.staged_lock();
+    assert!(staged.contains("name = \"extra\""), "{staged}");
+    assert!(staged.contains("source = \"git+"), "unpatched: {staged}");
+}
+
+#[test]
+fn test_repin_stage_with_a_dependency_removed_while_patched_stages_a_lock_without_it() {
+    let f = Fx::new();
+    f.add_path_dep();
+    f.cargo(&["generate-lockfile"]);
+    git(&f.consumer, &["add", "-A"]);
+    git(&f.consumer, &["commit", "-q", "-m", "extra"]);
+    f.apply();
+    f.remove_path_dep();
+
+    f.repin(&["--stage"]).success();
+
+    let staged = f.staged_lock();
+    assert!(!staged.contains("name = \"extra\""), "{staged}");
+    assert!(staged.contains("source = \"git+"), "unpatched: {staged}");
+}
+
+#[test]
+fn test_repin_of_a_git_dependency_added_while_patched_moves_it() {
+    let f = Fx::new();
+    let (_, url2, first2) = upstream(&f.tmp.path().join("upstream2"), "other");
+    let checkout2 = clone(&url2, &f.tmp.path().join("search/dev/other"));
+    local_commit(&checkout2);
+    f.apply();
+    let manifest = f.read("Cargo.toml");
+    fs::write(
+        f.consumer.join("Cargo.toml"),
+        format!("{manifest}other = {{ git = \"{url2}\", rev = \"{first2}\" }}\n"),
+    )
+    .unwrap();
+
+    f.repin(&["other", "--stage"]).success();
+
+    let staged = f.staged_lock();
+    assert!(staged.contains("name = \"other\""), "{staged}");
+    assert!(staged.contains("source = \"git+"), "unpatched: {staged}");
+}
+
 #[test]
 fn test_repin_that_cargo_refuses_puts_everything_back_patch_and_saved_lock_included() {
     let f = Fx::new();
