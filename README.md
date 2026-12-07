@@ -86,16 +86,19 @@ If none is set, the search walks up, one level at a time, and stops early:
    away, until the account's home (the password database's, not `$HOME`) is
    reached; it never goes above it, and a project outside the home is searched
    from its own root only;
-3. and it STOPS as soon as every target dependency has at least one candidate.
+3. and it STOPS for a dependency as soon as the checkouts found settle which
+   one it gets (an explicit pick, the sticky patch, branch pairing, the
+   config's label, or only one checkout), or at the home.
 
-The trade-off: a farther duplicate of a dependency is not seen once a nearer
-candidate is found, and nothing beyond the level where the last dependency
-turned up is scanned at all, which is what keeps it cheap in a large home.
-Branch pairing and labels choose among the candidates found, so to reach a
-farther checkout, set `search_paths` (or `--search-path`). A dependency found
-nowhere sends the walk all the way to the home. `cargo local-pins scan` lists
-the whole walk. Labels are relative to the top of the search (the explicit
-root, or the home), so they do not change with where you run from.
+While a dependency's checkouts are still ambiguous under those rules (say, a
+crowd of worktrees on other branches beside the project, with the primary on
+the configured branch farther up) the walk keeps going outward, up to the
+whole home. Once every dependency is settled a farther duplicate is not seen,
+which keeps the common case cheap in a large home; to reach it anyway, set
+`search_paths` (or `--search-path`). A dependency found nowhere, or left
+ambiguous, sends the walk all the way to the home. `cargo local-pins scan`
+lists the whole walk. Labels are relative to the top of the search (the
+explicit root, or the home), so they do not change with where you run from.
 `config show` says which mode applied, the highest directory a walk reached,
 whether it went all the way, and the trade-off.
 

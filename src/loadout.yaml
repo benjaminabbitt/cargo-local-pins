@@ -86,11 +86,12 @@ run:
           it; `config search-path add <dir>` sets `search_paths`. Checkouts are
           searched for in exactly `search_paths` when set, else by a walk up:
           the workspace root's subtree, then each ancestor's other children,
-          nearest first, never above the account's home, STOPPING as soon as
-          every target dependency has a candidate (a farther duplicate is not
-          seen; pairing and labels choose among those found; set
-          `search_paths` to reach it). `config show` reports the mode and how
-          far the walk went.
+          nearest first, never above the account's home, STOPPING for a
+          dependency once its checkouts settle the choice (pick, patch,
+          pairing, label, or a lone checkout) and, while they leave it
+          ambiguous, going on to the whole home (a farther duplicate of a
+          settled dependency is not seen; set `search_paths` to reach it).
+          `config show` reports the mode and how far the walk went.
         - A TRANSIENT (agent, feature) worktree, end to end. Created:
           `git worktree add -b <branch>` of the project (and of the dependency
           on the same branch name): no patch file, no state. post-checkout

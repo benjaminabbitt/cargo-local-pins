@@ -225,7 +225,7 @@ fn test_scan_skips_submodule_checkouts_but_keeps_worktrees() {
 
 // ---- the walk up from the working directory --------------------------------
 
-use local_pins::scan::{Search, Walked, scan_up};
+use local_pins::scan::{Search, Walked, holds, scan_up};
 
 /// A fake home with checkouts at three distances from `home/ws/ctxloom/app`,
 /// and one outside the home.
@@ -260,7 +260,7 @@ fn labels(w: &Walked) -> Vec<&str> {
 fn test_a_full_walk_finds_siblings_before_cousins_nearest_first() {
     let (_tmp, home, start) = walk_fixture();
 
-    let walked = scan_up(&start, &home, None);
+    let walked = scan_up(&start, &home, false, None);
 
     assert_eq!(
         labels(&walked),
@@ -278,7 +278,7 @@ fn test_a_full_walk_finds_siblings_before_cousins_nearest_first() {
 fn test_a_sibling_is_found_without_scanning_the_rest() {
     let (_tmp, home, start) = walk_fixture();
 
-    let walked = scan_up(&start, &home, Some(&[key("sib")]));
+    let walked = scan_up(&start, &home, false, Some(&|f| holds(f, &[key("sib")])));
 
     assert!(labels(&walked).contains(&"ws/ctxloom/sibling"));
     assert!(!labels(&walked).contains(&"ws/worktrees/far"), "{walked:?}");
@@ -291,7 +291,12 @@ fn test_a_sibling_is_found_without_scanning_the_rest() {
 fn test_the_walk_stops_as_soon_as_every_target_has_a_candidate() {
     let (_tmp, home, start) = walk_fixture();
 
-    let walked = scan_up(&start, &home, Some(&[key("sib"), key("far")]));
+    let walked = scan_up(
+        &start,
+        &home,
+        false,
+        Some(&|f| holds(f, &[key("sib"), key("far")])),
+    );
 
     assert_eq!(walked.reached, Some(home.join("ws")));
     assert!(labels(&walked).contains(&"ws/worktrees/far"));
@@ -302,7 +307,7 @@ fn test_the_walk_stops_as_soon_as_every_target_has_a_candidate() {
 fn test_a_dependency_found_only_at_a_higher_ancestor_is_reached() {
     let (_tmp, home, start) = walk_fixture();
 
-    let walked = scan_up(&start, &home, Some(&[key("else")]));
+    let walked = scan_up(&start, &home, false, Some(&|f| holds(f, &[key("else")])));
 
     assert!(labels(&walked).contains(&"elsewhere"), "{walked:?}");
     assert_eq!(walked.reached, Some(home.clone()));
@@ -312,7 +317,7 @@ fn test_a_dependency_found_only_at_a_higher_ancestor_is_reached() {
 fn test_the_walk_stops_at_the_home_and_never_looks_above_it() {
     let (tmp, home, start) = walk_fixture();
 
-    let walked = scan_up(&start, &home, Some(&[key("out")]));
+    let walked = scan_up(&start, &home, false, Some(&|f| holds(f, &[key("out")])));
 
     assert!(walked.found.iter().all(|c| c.path.starts_with(&home)));
     assert!(!labels(&walked).iter().any(|l| l.contains("outside")));
@@ -329,7 +334,7 @@ fn test_a_farther_duplicate_is_not_seen_once_a_nearer_candidate_is_found() {
         &[("origin", "https://x.example/sib")],
     );
 
-    let walked = scan_up(&start, &home, Some(&[key("sib")]));
+    let walked = scan_up(&start, &home, false, Some(&|f| holds(f, &[key("sib")])));
 
     let sibs: Vec<_> = labels(&walked)
         .into_iter()
@@ -342,7 +347,7 @@ fn test_a_farther_duplicate_is_not_seen_once_a_nearer_candidate_is_found() {
 fn test_nothing_wanted_scans_nothing() {
     let (_tmp, home, start) = walk_fixture();
 
-    let walked = scan_up(&start, &home, Some(&[]));
+    let walked = scan_up(&start, &home, true, None);
 
     assert!(walked.found.is_empty());
     assert_eq!(walked.reached, None);
@@ -352,8 +357,8 @@ fn test_nothing_wanted_scans_nothing() {
 fn test_walk_labels_do_not_depend_on_where_it_starts() {
     let (_tmp, home, _) = walk_fixture();
 
-    let from_far = scan_up(&home.join("ws/worktrees/far"), &home, None);
-    let from_app = scan_up(&home.join("ws/ctxloom/app"), &home, None);
+    let from_far = scan_up(&home.join("ws/worktrees/far"), &home, false, None);
+    let from_app = scan_up(&home.join("ws/ctxloom/app"), &home, false, None);
 
     let mut a: Vec<_> = labels(&from_far).into_iter().map(String::from).collect();
     let mut b: Vec<_> = labels(&from_app).into_iter().map(String::from).collect();

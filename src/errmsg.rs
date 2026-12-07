@@ -38,4 +38,4 @@ pub const NOTHING_TO_DO: &str =
 pub const SKIPPED_AMBIGUOUS: &str =
     "several checkouts match: pick one with --pick, `config add`, or pair a branch";
 /// Not an error: what a walk up that stops early costs, as `config show` says it.
-pub const WALK_UP_TRADE_OFF: &str = "the walk stops once every target dependency has a candidate: farther checkouts of it are not seen; pairing and labels choose among those found";
+pub const WALK_UP_TRADE_OFF: &str = "the walk keeps going while a target dependency's checkouts leave its choice open, and stops once each is decided or the whole home is covered: farther checkouts are not seen after that; pairing and labels choose among those found";

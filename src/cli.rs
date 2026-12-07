@@ -44,7 +44,7 @@ use crate::gitremote::{canonical, names_repo, repo_name};
 use crate::guard::{self, Place};
 use crate::locate::find_package;
 use crate::render::{Patch, render as render_patch};
-use crate::scan::{Checkout, Index, Search, branch_of};
+use crate::scan::{Checkout, Index, Search, Walked, branch_of};
 use crate::select::{self, Selection, select};
 use crate::{EN_US, LOADOUT, config, errmsg, gitignore, logmsg, repin};
 
@@ -1900,19 +1900,19 @@ fn resolve(deps: &[GitDep], sel: &Request) -> Result<Resolved, Error> {
     let idle = !named && repos.is_empty();
 
     let search = search_plan(sel.search, &sel.consumer.root)?;
-    let wanted: Vec<String> = repos.keys().cloned().collect();
-    let walked = search.scan_for(&wanted);
+    let context_of = |repo: &Repo| Context {
+        applied: sel.applied,
+        branch: sel.consumer.branch.as_deref(),
+        label: label_for(repo, &sel.consumer.labels),
+    };
+    let walked = locate(&search, &repos, &picks, &context_of);
     let (reached, complete) = (walked.reached, walked.complete);
     let index = Index::new(walked.found);
     let mut used_global: BTreeSet<&str> = BTreeSet::new();
     let mut choices: Vec<(Repo, Choice)> = Vec::new();
     for repo in repos.values() {
         let candidates = index.lookup(&repo.url);
-        let context = Context {
-            applied: sel.applied,
-            branch: sel.consumer.branch.as_deref(),
-            label: label_for(repo, &sel.consumer.labels),
-        };
+        let context = context_of(repo);
         let choice = choose(repo, candidates, &picks, &context, &mut used_global)?;
         choices.push((repo.clone(), choice));
     }
@@ -1955,6 +1955,37 @@ fn resolve(deps: &[GitDep], sel: &Request) -> Result<Resolved, Error> {
         kept,
         idle,
     })
+}
+
+/// The checkouts of `repos` that `search` finds. A walk up keeps going
+/// outward while any repository's checkouts leave its choice undecided, so a
+/// nearer crowd of worktrees never hides the checkout the order would pick
+/// farther up; it stops once every repository is decided, or at the home.
+fn locate<'a>(
+    search: &Search,
+    repos: &BTreeMap<String, Repo>,
+    picks: &Picks,
+    context_of: &dyn Fn(&Repo) -> Context<'a>,
+) -> Walked {
+    let settled = |found: &[Checkout]| {
+        let index = Index::new(found.to_vec());
+        repos
+            .values()
+            .all(|repo| decided(repo, index.lookup(&repo.url), picks, &context_of(repo)))
+    };
+    search.scan_for(repos.is_empty(), &settled)
+}
+
+/// Whether `candidates` already settle which checkout `repo` gets: the order
+/// picks one. Several candidates it cannot tell apart, none at all, or a
+/// pick that names none of them (a nearer search may not have reached it yet)
+/// leave it open.
+fn decided(repo: &Repo, candidates: &[Checkout], picks: &Picks, context: &Context) -> bool {
+    let mut scratch = BTreeSet::new();
+    matches!(
+        choose(repo, candidates, picks, context, &mut scratch),
+        Ok(Choice::Chosen(..))
+    )
 }
 
 /// Take out of `choices` each repository the order left ambiguous (a hook
@@ -2344,8 +2375,12 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{BehindPin, behind_pin};
+    use super::{BehindPin, Context, Picks, Repo, behind_pin, config, locate};
+    use crate::config::Entry;
+    use crate::scan::Search;
     use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
 
     fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
@@ -2377,5 +2412,134 @@ mod tests {
         let resolved = map(&[("odd", "0.1.0"), ("local-only", "0.0.1")]);
 
         assert!(behind_pin(&pinned, &resolved).is_empty());
+    }
+
+    // ---- the walk keeps going while the choice is open ----------------------
+
+    const DEP_URL: &str = "https://x.example/dep.git";
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// A checkout of the dependency at `dir`, on `branch`.
+    fn dep_checkout(dir: &Path, branch: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-q", "-b", branch]);
+        git(dir, &["remote", "add", "origin", DEP_URL]);
+    }
+
+    /// home/ws/worktrees holds `n` checkouts on branches `wt-<i>`, and the
+    /// primary at home/dep is on `main`; the walk starts at home/ws/project.
+    fn layout(n: usize) -> (tempfile::TempDir, PathBuf, Search) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().canonicalize().unwrap().join("home");
+        std::fs::create_dir_all(home.join("ws/project")).unwrap();
+        for i in 0..n {
+            dep_checkout(
+                &home.join(format!("ws/worktrees/dep--wt-{i}")),
+                &format!("wt-{i}"),
+            );
+        }
+        dep_checkout(&home.join("dep"), "main");
+        let search = Search::WalkUp {
+            from: home.join("ws/project"),
+            to: home.clone(),
+        };
+        (tmp, home, search)
+    }
+
+    /// The sorted labels the walk found for the dependency, given the
+    /// consumer's branch and the config's label.
+    fn walked_labels(search: &Search, branch: Option<&str>, label: Option<&str>) -> Vec<String> {
+        let repo = Repo {
+            url: DEP_URL.into(),
+            deps: Vec::new(),
+        };
+        let repos = std::collections::BTreeMap::from([(
+            crate::gitremote::canonical(DEP_URL).unwrap(),
+            repo,
+        )]);
+        let picks = Picks::new(&[], &[], false).unwrap();
+        let label = label.map(|l| config::Label {
+            label: l.into(),
+            from: Entry::Project,
+        });
+        let context_of = |_: &Repo| Context {
+            applied: &[],
+            branch,
+            label: label.as_ref(),
+        };
+        let mut labels: Vec<String> = locate(search, &repos, &picks, &context_of)
+            .found
+            .into_iter()
+            .map(|c| c.label)
+            .collect();
+        labels.sort();
+        labels
+    }
+
+    #[test]
+    fn test_locate_walks_past_ambiguous_worktrees_to_the_labelled_primary() {
+        let (_tmp, _home, search) = layout(3);
+
+        let labels = walked_labels(&search, Some("no-checkout-has-this"), Some("main"));
+
+        assert!(labels.contains(&"dep".to_string()), "{labels:?}");
+    }
+
+    #[test]
+    fn test_locate_stops_when_a_nearer_worktree_pairs_by_branch() {
+        let (_tmp, _home, search) = layout(3);
+
+        let labels = walked_labels(&search, Some("wt-1"), Some("main"));
+
+        assert!(!labels.contains(&"dep".to_string()), "{labels:?}");
+        assert!(
+            labels.contains(&"ws/worktrees/dep--wt-1".to_string()),
+            "{labels:?}"
+        );
+    }
+
+    #[test]
+    fn test_locate_covers_the_whole_home_when_it_stays_ambiguous() {
+        let (_tmp, _home, search) = layout(2);
+
+        let labels = walked_labels(&search, Some("no-checkout-has-this"), None);
+
+        assert_eq!(labels.len(), 3, "{labels:?}");
+    }
+
+    #[test]
+    fn test_locate_never_leaves_the_home() {
+        let (tmp, home, _) = layout(2);
+        dep_checkout(&tmp.path().join("outside"), "main");
+        let search = Search::WalkUp {
+            from: home.join("ws/project"),
+            to: home,
+        };
+
+        let labels = walked_labels(&search, Some("no-checkout-has-this"), None);
+
+        assert_eq!(labels.len(), 3, "{labels:?}");
+        assert!(!labels.iter().any(|l| l.contains("outside")), "{labels:?}");
+    }
+
+    #[test]
+    fn test_locate_stops_at_the_first_unambiguous_single_checkout() {
+        let (_tmp, home, search) = layout(0);
+        dep_checkout(&home.join("ws/project/dep-near"), "main");
+
+        let labels = walked_labels(&search, None, None);
+
+        assert_eq!(labels, ["ws/project/dep-near"]);
     }
 }

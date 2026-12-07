@@ -71,6 +71,9 @@ pub enum Search {
     WalkUp { from: PathBuf, to: PathBuf },
 }
 
+/// Whether the checkouts found so far decide everything a walk up wanted.
+pub type Settled<'a> = dyn Fn(&[Checkout]) -> bool + 'a;
+
 /// What a search found, and how far up it went.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Walked {
@@ -105,27 +108,29 @@ impl Search {
     pub fn scan(&self) -> Vec<Checkout> {
         match self {
             Search::Explicit(roots) => scan(roots),
-            Search::WalkUp { from, to } => scan_up(from, to, None).found,
+            Search::WalkUp { from, to } => scan_up(from, to, false, None).found,
         }
     }
 
-    /// The checkouts of the repositories `wanted` (canonical remote keys). A
-    /// walk up stops as soon as each has a candidate, so a farther checkout
-    /// of one already found is not seen; explicit roots are scanned whole.
-    pub fn scan_for(&self, wanted: &[String]) -> Walked {
+    /// The checkouts a command needs. A walk up stops as soon as `settled`
+    /// says what it has found decides everything wanted, so a farther
+    /// checkout is not seen once it no longer matters; with `nothing_wanted`
+    /// it scans nothing. Explicit roots are scanned whole.
+    pub fn scan_for(&self, nothing_wanted: bool, settled: &Settled<'_>) -> Walked {
         match self {
             Search::Explicit(roots) => Walked {
                 found: scan(roots),
                 reached: None,
                 complete: true,
             },
-            Search::WalkUp { from, to } => scan_up(from, to, Some(wanted)),
+            Search::WalkUp { from, to } => scan_up(from, to, nothing_wanted, Some(settled)),
         }
     }
 }
 
-/// Whether every key of `wanted` is a remote of some checkout of `found`.
-fn satisfied(found: &[Checkout], wanted: &[String]) -> bool {
+/// Whether every key of `wanted` (canonical remote keys) is a remote of some
+/// checkout of `found`: the weakest `settled` a walk up can use.
+pub fn holds(found: &[Checkout], wanted: &[String]) -> bool {
     wanted.iter().all(|key| {
         found.iter().any(|c| {
             c.remotes
@@ -137,11 +142,16 @@ fn satisfied(found: &[Checkout], wanted: &[String]) -> bool {
 
 /// Look for checkouts nearest `from` first, one level at a time: `from`'s own
 /// subtree, then each ancestor's OTHER children (never the one already
-/// scanned), up to and including `to`, never above it. With `wanted` (the
-/// canonical remote keys of the repositories needed), stop as soon as each
-/// has a candidate; with `None`, go all the way. Labels are relative to `to`,
-/// so they do not change with where the walk starts.
-pub fn scan_up(from: &Path, to: &Path, wanted: Option<&[String]>) -> Walked {
+/// scanned), up to and including `to`, never above it. With `settled`, stop
+/// as soon as it says the checkouts found so far decide everything wanted;
+/// with `None`, go all the way. `nothing_wanted` scans nothing. Labels are
+/// relative to `to`, so they do not change with where the walk starts.
+pub fn scan_up(
+    from: &Path,
+    to: &Path,
+    nothing_wanted: bool,
+    settled: Option<&Settled<'_>>,
+) -> Walked {
     let from = from.canonicalize().unwrap_or_else(|_| from.to_path_buf());
     let to = to.canonicalize().unwrap_or_else(|_| to.to_path_buf());
     let mut found: Vec<Checkout> = Vec::new();
@@ -152,8 +162,8 @@ pub fn scan_up(from: &Path, to: &Path, wanted: Option<&[String]>) -> Walked {
         }
         batch
     };
-    let done = |found: &[Checkout]| wanted.is_some_and(|w| satisfied(found, w));
-    if wanted.is_some_and(<[String]>::is_empty) {
+    let done = |found: &[Checkout]| settled.is_some_and(|f| f(found));
+    if nothing_wanted {
         return Walked {
             found,
             reached,
