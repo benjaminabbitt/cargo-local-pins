@@ -409,7 +409,8 @@ fn test_repin_with_nothing_configured_and_no_patch_does_nothing_and_says_so() {
     );
     let err = stderr_of(&done);
     assert_eq!(err.lines().count(), 1, "{err}");
-    assert!(err.contains("nothing to do"), "{err}");
+    assert!(err.contains(local_pins::errmsg::REPIN_NO_TARGET), "{err}");
+    assert!(err.contains("repin NAME"), "says how to name one: {err}");
 }
 
 #[test]

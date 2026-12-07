@@ -1126,7 +1126,7 @@ fn run_repin(args: &RepinArgs, voice: &Voice) -> Result<(), Failure> {
         },
     )?;
     if idle {
-        eprintln!("local-pins: {}", errmsg::NOTHING_TO_DO);
+        eprintln!("local-pins: {}", errmsg::REPIN_NO_TARGET);
         return emit(voice, &report);
     }
     if args.stage {
