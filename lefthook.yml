@@ -32,7 +32,11 @@ pre-commit:
     tests:
       priority: 5
       glob: "*.{rs,toml,ftl,yaml}"
-      run: just test
+      # The suite builds fixture repositories and runs the binary against them:
+      # git's repository-locating variables, exported into this hook, would
+      # point those at this repository (committing fixtures into it, writing
+      # fixture locks into its index).
+      run: env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_PREFIX -u GIT_COMMON_DIR just test
 
 # A fresh or changed worktree gets its pins from the home config and branch
 # pairing; a commit or merge patches the working tree again after the pins and
