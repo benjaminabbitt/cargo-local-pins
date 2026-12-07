@@ -238,6 +238,38 @@ fn test_hook_follows_git_dash_c_in_a_chained_command() {
     assert!(denied(&f.hook(&cmd, f.tmp.path())).is_some());
 }
 
+/// A second checkout of the consumer: its working tree is clean however the
+/// consumer's is patched.
+fn clean_worktree(f: &Fx) -> PathBuf {
+    let wt = f.tmp.path().join("wt");
+    git(
+        &f.consumer,
+        &["worktree", "add", "-q", "-b", "other", wt.to_str().unwrap()],
+    );
+    wt
+}
+
+#[test]
+fn test_hook_denies_a_commit_after_cd_into_the_patched_checkout() {
+    let f = Fx::new();
+    f.apply();
+    let cmd = format!("cd {} && git commit -qam wip", f.consumer.display());
+
+    // The session's directory is no project; the cd names the one committed in.
+    assert!(denied(&f.hook(&cmd, f.tmp.path())).is_some());
+}
+
+#[test]
+fn test_hook_allows_a_commit_after_cd_into_a_clean_checkout() {
+    let f = Fx::new();
+    let wt = clean_worktree(&f);
+    f.apply();
+    let cmd = format!("cd {} && git commit -qam wip", wt.display());
+
+    // The session's checkout is patched; the worktree it commits in is not.
+    assert_eq!(f.hook(&cmd, &f.consumer), "");
+}
+
 #[test]
 fn test_hook_with_an_unreadable_payload_allows() {
     let f = Fx::new();

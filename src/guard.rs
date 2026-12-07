@@ -189,32 +189,182 @@ pub struct GitStep {
 }
 
 /// The `git commit` / `git push` steps of `command`, run from `cwd`. Each
-/// `&&`, `||`, `;`, `|` or newline separated part is read on its own; a part
-/// that does not split as shell words is skipped.
+/// `&&`, `||`, `;`, `|` or newline separated part is read on its own, in
+/// order, and a part that does not split as shell words is skipped.
+///
+/// The directory is carried across parts as the shell would: `cd` and
+/// `pushd` move it (relative to the directory then current), `popd` returns
+/// it, and a `( ... )` subshell, which includes `$( ... )`, restores it on
+/// leaving. A bare `cd` goes to `$HOME` (no `$HOME`: stays). `cd -` goes to
+/// the directory the command last left (none yet: stays). A target the shell
+/// would expand (`$X`, a glob, `~user`) is unknowable here and leaves the
+/// directory where the command last named it, so the check still reads a
+/// real repository rather than none. `git -C` composes on top.
 pub fn git_steps(command: &str, cwd: &Path) -> Vec<GitStep> {
-    let mut parts = vec![command.to_string()];
-    for sep in ["&&", "||", ";", "|", "\n"] {
-        parts = parts
-            .iter()
-            .flat_map(|p| p.split(sep).map(str::to_string).collect::<Vec<_>>())
-            .collect();
-    }
-    parts
-        .iter()
-        .filter_map(|p| shell_words::split(p).ok())
-        .filter_map(|words| git_step(&words, cwd))
-        .collect()
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    git_steps_in(command, cwd, home.as_deref())
 }
 
-fn git_step(words: &[String], cwd: &Path) -> Option<GitStep> {
-    let mut i = words
+/// A shell command's pieces: the parts between separators, and the
+/// parentheses that open and close a subshell.
+#[derive(Debug, PartialEq, Eq)]
+enum Token {
+    Part(String),
+    Open,
+    Close,
+}
+
+/// Split `command` at `&&`, `||`, `;`, `|` and newline (blind to quotes, so a
+/// separator inside quotes over-matches: that costs a check, never a missed
+/// one) and at parentheses outside quotes.
+fn tokens(command: &str) -> Vec<Token> {
+    let mut out = Vec::new();
+    let mut part = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+    let flush = |part: &mut String, out: &mut Vec<Token>| {
+        out.push(Token::Part(std::mem::take(part)));
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '&' | '|' if chars.peek() == Some(&c) => {
+                chars.next();
+                flush(&mut part, &mut out);
+                quote = None;
+            }
+            ';' | '|' | '\n' => {
+                flush(&mut part, &mut out);
+                quote = None;
+            }
+            '(' | ')' if quote.is_none() => {
+                flush(&mut part, &mut out);
+                out.push(if c == '(' { Token::Open } else { Token::Close });
+            }
+            '\\' if quote != Some('\'') => {
+                part.push(c);
+                part.extend(chars.next());
+            }
+            '\'' | '"' => {
+                if quote.is_none() {
+                    quote = Some(c);
+                } else if quote == Some(c) {
+                    quote = None;
+                }
+                part.push(c);
+            }
+            _ => part.push(c),
+        }
+    }
+    flush(&mut part, &mut out);
+    out
+}
+
+/// The shell's working directory and the directories `popd` returns to.
+#[derive(Clone)]
+struct Cwd {
+    dir: PathBuf,
+    /// `$OLDPWD`: where `cd -` goes.
+    prev: Option<PathBuf>,
+    stack: Vec<PathBuf>,
+}
+
+impl Cwd {
+    fn go(&mut self, to: PathBuf) {
+        self.prev = Some(std::mem::replace(&mut self.dir, to));
+    }
+
+    /// Where `cd target` / `pushd target` leads, or `None` when the target
+    /// cannot be known without running the shell.
+    fn resolve(&self, target: Option<&str>, home: Option<&Path>) -> Option<PathBuf> {
+        match target {
+            None => home.map(Path::to_path_buf),
+            Some("-") => self.prev.clone(),
+            Some("~") => home.map(Path::to_path_buf),
+            Some(t) if t.starts_with("~/") => home.map(|h| h.join(&t[2..])),
+            Some(t) if t.starts_with('~') || t.contains(['$', '`', '*', '?', '[', '{']) => None,
+            Some(t) => Some(self.dir.join(t)),
+        }
+    }
+}
+
+/// The first argument of `cd` / `pushd` that is not an option.
+fn dir_arg(args: &[String]) -> Option<&str> {
+    let mut args = args.iter().map(String::as_str);
+    loop {
+        match args.next()? {
+            "--" => return args.next(),
+            a if a.starts_with('-') && a.len() > 1 => {}
+            a => return Some(a),
+        }
+    }
+}
+
+fn git_steps_in(command: &str, cwd: &Path, home: Option<&Path>) -> Vec<GitStep> {
+    let mut at = Cwd {
+        dir: cwd.to_path_buf(),
+        prev: None,
+        stack: Vec::new(),
+    };
+    let mut subshells: Vec<Cwd> = Vec::new();
+    let mut steps = Vec::new();
+    for token in tokens(command) {
+        let part = match token {
+            Token::Open => {
+                subshells.push(at.clone());
+                continue;
+            }
+            Token::Close => {
+                if let Some(outer) = subshells.pop() {
+                    at = outer;
+                }
+                continue;
+            }
+            Token::Part(part) => part,
+        };
+        let Ok(words) = shell_words::split(&part) else {
+            continue;
+        };
+        let Some((i, program)) = command_word(&words) else {
+            continue;
+        };
+        let args = &words[i + 1..];
+        match program {
+            "cd" => {
+                if let Some(to) = at.resolve(dir_arg(args), home) {
+                    at.go(to);
+                }
+            }
+            "pushd" => {
+                if let Some(to) = at.resolve(dir_arg(args), home) {
+                    at.stack.push(at.dir.clone());
+                    at.go(to);
+                }
+            }
+            "popd" => {
+                if let Some(to) = at.stack.pop() {
+                    at.go(to);
+                }
+            }
+            "git" => steps.extend(git_step(args, &at.dir)),
+            _ => {}
+        }
+    }
+    steps
+}
+
+/// The index and program name of the command in `words`, past any leading
+/// `NAME=value` assignments.
+fn command_word(words: &[String]) -> Option<(usize, &str)> {
+    let i = words
         .iter()
         .position(|w| !w.contains('=') || w.starts_with('-'))?;
     let program = Path::new(&words[i]).file_name()?.to_str()?;
-    if program != "git" {
-        return None;
-    }
-    i += 1;
+    Some((i, program))
+}
+
+/// The step a `git` command is, given its `words` after `git`, run in `cwd`.
+fn git_step(words: &[String], cwd: &Path) -> Option<GitStep> {
+    let mut i = 0;
     let mut dir = cwd.to_path_buf();
     while let Some(w) = words.get(i) {
         match w.as_str() {
@@ -299,10 +449,25 @@ mod tests {
     }
 
     fn steps(command: &str) -> Vec<(String, Vec<Place>)> {
-        git_steps(command, Path::new("/w"))
+        steps_home(command, None)
+    }
+
+    fn steps_home(command: &str, home: Option<&str>) -> Vec<(String, Vec<Place>)> {
+        git_steps_in(command, Path::new("/w"), home.map(Path::new))
             .into_iter()
             .map(|s| (s.dir.display().to_string(), s.places))
             .collect()
+    }
+
+    fn dirs_home(command: &str, home: &str) -> Vec<String> {
+        steps_home(command, Some(home))
+            .into_iter()
+            .map(|(d, _)| d)
+            .collect()
+    }
+
+    fn dirs(command: &str) -> Vec<String> {
+        steps(command).into_iter().map(|(d, _)| d).collect()
     }
 
     #[test]
@@ -380,7 +545,7 @@ mod tests {
     #[test]
     fn test_git_steps_follows_global_options_env_and_chains() {
         assert_eq!(
-            steps("cd x && FOO=1 /usr/bin/git -C sub -c k=v --no-pager commit; git push"),
+            steps("ls && FOO=1 /usr/bin/git -C sub -c k=v --no-pager commit; git push"),
             [
                 ("/w/sub".into(), vec![Place::Staged]),
                 ("/w".into(), vec![Place::Head]),
@@ -393,6 +558,86 @@ mod tests {
         assert_eq!(
             steps("git -C a/b push"),
             [("/w/a/b".into(), vec![Place::Head])]
+        );
+    }
+
+    #[test]
+    fn test_git_steps_judges_a_commit_in_the_directory_cd_moved_to() {
+        assert_eq!(
+            steps("cd /other/worktree && git commit -qam x"),
+            [(
+                "/other/worktree".into(),
+                vec![Place::Staged, Place::WorkTree]
+            )]
+        );
+    }
+
+    #[test]
+    fn test_git_steps_resolves_a_relative_cd_against_the_current_directory() {
+        assert_eq!(dirs("cd a && cd b && git push"), ["/w/a/b"]);
+        assert_eq!(dirs("cd a; cd /abs; cd c\ngit push"), ["/abs/c"]);
+        assert_eq!(dirs("git push && cd a"), ["/w"]);
+    }
+
+    #[test]
+    fn test_git_steps_composes_dash_c_on_top_of_cd() {
+        assert_eq!(dirs("cd a && git -C b push"), ["/w/a/b"]);
+        assert_eq!(dirs("cd a && git -C /abs push"), ["/abs"]);
+    }
+
+    #[test]
+    fn test_git_steps_scopes_a_cd_in_a_subshell_to_the_subshell() {
+        assert_eq!(
+            steps("(cd a && git push) && git commit -m x"),
+            [
+                ("/w/a".into(), vec![Place::Head]),
+                ("/w".into(), vec![Place::Staged]),
+            ]
+        );
+        assert_eq!(
+            dirs("(cd a; (cd b; git push); git push); git push"),
+            ["/w/a/b", "/w/a", "/w"]
+        );
+        assert_eq!(dirs("x=$(cd a && pwd); git push"), ["/w"]);
+    }
+
+    #[test]
+    fn test_git_steps_pushd_moves_and_popd_returns() {
+        assert_eq!(
+            dirs("pushd a && git push && popd && git push"),
+            ["/w/a", "/w"]
+        );
+        assert_eq!(dirs("pushd a; pushd b; popd; git push"), ["/w/a"]);
+        assert_eq!(dirs("popd; git push"), ["/w"]);
+    }
+
+    #[test]
+    fn test_git_steps_bare_cd_goes_home_and_cd_dash_goes_back() {
+        assert_eq!(dirs_home("cd && git push", "/home/u"), ["/home/u"]);
+        assert_eq!(dirs_home("cd ~ && git push", "/home/u"), ["/home/u"]);
+        assert_eq!(dirs_home("cd ~/x && git push", "/home/u"), ["/home/u/x"]);
+        assert_eq!(dirs("cd a && cd - && git push"), ["/w"]);
+        // No earlier directory is known: stay where the command started.
+        assert_eq!(dirs("cd - && git push"), ["/w"]);
+        // No HOME to go to: stay put.
+        assert_eq!(dirs("cd && git push"), ["/w"]);
+    }
+
+    #[test]
+    fn test_git_steps_cd_reads_options_quotes_and_unknowable_targets() {
+        assert_eq!(dirs("cd -P a && git push"), ["/w/a"]);
+        assert_eq!(dirs("cd -- a && git push"), ["/w/a"]);
+        assert_eq!(dirs("cd \"my dir\" && git push"), ["/w/my dir"]);
+        // A target the shell would expand is unknowable here: keep the
+        // directory the command last named.
+        assert_eq!(dirs("cd a && cd $X && git push"), ["/w/a"]);
+    }
+
+    #[test]
+    fn test_git_steps_reads_a_commit_whose_message_holds_parentheses() {
+        assert_eq!(
+            steps("cd a && git commit -m \"fix (x) now\""),
+            [("/w/a".into(), vec![Place::Staged])]
         );
     }
 
