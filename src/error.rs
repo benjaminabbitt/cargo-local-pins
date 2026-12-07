@@ -85,6 +85,15 @@ pub enum Error {
     RepinWouldSplit {
         splits: String,
     },
+    /// The checkout repin would pin to is an ancestor of the rev already
+    /// pinned: it has not been fast-forwarded, and pinning it would move the
+    /// pin backwards; nothing was changed.
+    RepinBehindPin {
+        repo: String,
+        pin: String,
+        head: String,
+        path: String,
+    },
     Io {
         what: String,
         detail: String,
@@ -155,6 +164,7 @@ impl Diagnostic for Error {
             Error::DivergedCheckout { .. } => code!("diverged-checkout"),
             Error::RepinLockFailed { .. } => code!("repin-lock-failed"),
             Error::RepinWouldSplit { .. } => code!("repin-would-split"),
+            Error::RepinBehindPin { .. } => code!("repin-behind-pin"),
             Error::Io { .. } => code!("io-failed"),
         }
     }
@@ -184,6 +194,17 @@ impl Diagnostic for Error {
                 ("tip", tip.as_str().into()),
             ],
             Error::RepinWouldSplit { splits } => vec![("splits", splits.as_str().into())],
+            Error::RepinBehindPin {
+                repo,
+                pin,
+                head,
+                path,
+            } => vec![
+                ("repo", repo.as_str().into()),
+                ("pin", pin.as_str().into()),
+                ("head", head.as_str().into()),
+                ("path", path.as_str().into()),
+            ],
             Error::PatchedLock { detail } => vec![("locks", detail.as_str().into())],
             Error::AmbiguousCheckout { choices } => vec![("choices", choices.as_str().into())],
             Error::UnknownPick { pick, choices } => vec![
@@ -216,6 +237,7 @@ impl ExitClass for Error {
             | Error::DirtyCheckout { .. }
             | Error::DetachedCheckout { .. }
             | Error::RepinWouldSplit { .. }
+            | Error::RepinBehindPin { .. }
             | Error::DivergedCheckout { .. } => Exit::REFUSED,
             Error::CargoMetadataFailed { .. }
             | Error::BadMetadata { .. }
@@ -269,6 +291,12 @@ pub fn diagnostic_samples() -> Vec<Error> {
         },
         Error::RepinLockFailed { detail: d() },
         Error::RepinWouldSplit { splits: d() },
+        Error::RepinBehindPin {
+            repo: d(),
+            pin: d(),
+            head: d(),
+            path: d(),
+        },
         Error::Io {
             what: d(),
             detail: d(),
@@ -374,6 +402,15 @@ mod tests {
             (
                 Error::RepinWouldSplit { splits: "s".into() },
                 errmsg::REPIN_WOULD_SPLIT,
+            ),
+            (
+                Error::RepinBehindPin {
+                    repo: "r".into(),
+                    pin: "p".into(),
+                    head: "h".into(),
+                    path: "/x".into(),
+                },
+                errmsg::REPIN_BEHIND_PIN,
             ),
         ];
         for (e, text) in pairs {

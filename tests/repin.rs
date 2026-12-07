@@ -428,6 +428,103 @@ fn test_repin_stage_leaves_the_pins_and_says_why_in_one_stderr_line_and_exits_ze
     assert!(f.staged().is_empty());
 }
 
+// ---- a checkout behind the pin ----------------------------------------------
+
+impl Fx {
+    /// The consumer pinned at a pushed commit its checkout then falls behind:
+    /// the checkout is reset to the first commit, an ancestor of the pin.
+    /// Returns the pin.
+    fn pin_ahead_of_checkout(&self) -> String {
+        let pin = self.advance_pushed();
+        let manifest = self.read("Cargo.toml").replace(&self.first, &pin);
+        fs::write(self.consumer.join("Cargo.toml"), manifest).unwrap();
+        self.cargo(&["generate-lockfile"]);
+        git(&self.consumer, &["add", "-A"]);
+        git(&self.consumer, &["commit", "-q", "-m", "pin the newer rev"]);
+        git(&self.checkout, &["reset", "-q", "--hard", &self.first]);
+        pin
+    }
+}
+
+#[test]
+fn test_repin_refuses_to_move_a_pin_back_to_a_checkout_behind_it() {
+    let f = Fx::new();
+    let pin = f.pin_ahead_of_checkout();
+    let before = (f.read("Cargo.toml"), f.read("Cargo.lock"));
+
+    let stderr = stderr_of(f.repin(&[]).code(48));
+
+    assert!(stderr.contains(errmsg::REPIN_BEHIND_PIN), "{stderr}");
+    let at = f.checkout.display().to_string();
+    for part in ["upstream", &pin, &f.first, &at, "fast-forward"] {
+        assert!(stderr.contains(part), "{part}: {stderr}");
+    }
+    assert_eq!(before, (f.read("Cargo.toml"), f.read("Cargo.lock")));
+}
+
+#[test]
+fn test_repin_stage_leaves_a_pin_its_checkout_is_behind_and_says_so_in_one_line() {
+    let f = Fx::new();
+    let pin = f.pin_ahead_of_checkout();
+    let before = (f.read("Cargo.toml"), f.read("Cargo.lock"));
+
+    let stderr = stderr_of(f.repin(&["--stage"]).success());
+
+    assert!(stderr.contains(errmsg::REPIN_BEHIND_PIN), "{stderr}");
+    assert!(stderr.contains(&pin), "{stderr}");
+    assert_eq!(stderr.trim_end().lines().count(), 1, "{stderr}");
+    assert_eq!(before, (f.read("Cargo.toml"), f.read("Cargo.lock")));
+    assert!(f.staged().is_empty());
+}
+
+#[test]
+fn test_repin_names_the_behind_pin_refusal_in_the_json_envelope() {
+    let f = Fx::new();
+    f.pin_ahead_of_checkout();
+    let search = f.search();
+
+    let out = f
+        .cmd_in(
+            &f.consumer,
+            &[
+                "repin",
+                "--search-path",
+                search.to_str().unwrap(),
+                "--format",
+                "json",
+            ],
+        )
+        .assert()
+        .code(48);
+
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.get_output().stdout).expect("a json envelope");
+    assert_eq!(v["error"]["code"], "local-pins-repin-behind-pin", "{v}");
+}
+
+#[test]
+fn test_repin_still_moves_a_pin_to_a_checkout_that_diverged_from_it() {
+    let f = Fx::new();
+    // The pin is a pushed commit on a side branch; the checkout's HEAD is a
+    // pushed commit on main: neither is an ancestor of the other.
+    git(&f.upstream, &["checkout", "-q", "-b", "side"]);
+    fs::write(f.upstream.join("SIDE"), "side\n").unwrap();
+    git(&f.upstream, &["add", "SIDE"]);
+    git(&f.upstream, &["commit", "-q", "-m", "side"]);
+    let pin = git(&f.upstream, &["rev-parse", "HEAD"]);
+    git(&f.upstream, &["checkout", "-q", "-"]);
+    let head = f.advance_pushed();
+    git(&f.checkout, &["fetch", "-q", "origin", "side"]);
+    let manifest = f.read("Cargo.toml").replace(&f.first, &pin);
+    fs::write(f.consumer.join("Cargo.toml"), manifest).unwrap();
+    f.cargo(&["generate-lockfile"]);
+
+    f.repin(&[]).success();
+
+    let manifest = f.read("Cargo.toml");
+    assert!(manifest.contains(&head), "{manifest}");
+}
+
 #[test]
 fn test_repin_names_the_refusal_in_the_json_envelope() {
     let f = Fx::new();

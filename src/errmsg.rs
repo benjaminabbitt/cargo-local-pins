@@ -31,6 +31,7 @@ pub const UNPUSHED_HEAD: &str = "is not pushed";
 pub const NO_HOLDERS: &str = "no package the lock shows";
 pub const REPIN_WOULD_SPLIT: &str =
     "would leave Cargo.lock holding a repository at more than one rev";
+pub const REPIN_BEHIND_PIN: &str = "the checkout is behind the pin";
 /// Not an error: the one stderr line of a hook form with no dependency to act on.
 pub const NOTHING_TO_DO: &str =
     "nothing to do: no dependency is configured for this project and no patch is applied here";

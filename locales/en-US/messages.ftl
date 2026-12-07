@@ -20,3 +20,4 @@ diverged-checkout = the checkout of { $repo } ({ $path }) has diverged from its 
 repin-lock-failed = cargo update could not move Cargo.lock to the new pins, and nothing was changed: { $ext_err_txt }
 unpushed-head = { $repo } { $rev } is not pushed ({ $detail }); pinned anyway, and pushing this project is refused until { $repo } is pushed
 repin-would-split = repin changed nothing: moving the pins would leave Cargo.lock holding a repository at more than one rev, and cargo builds both copies side by side (a type that crosses between them fails to compile, a static or registry in them is duplicated): { $splits }; repin the holders first, then repin this
+repin-behind-pin = repin changed nothing: it would move the pin of { $repo } backwards: the pin is { $pin } and the checkout ({ $path }) is at { $head }, an ancestor of it, so the checkout is behind the pin; fetch and fast-forward { $path }, then repin

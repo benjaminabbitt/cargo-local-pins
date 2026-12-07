@@ -173,6 +173,14 @@ checkout keeps its pin.
   written, so `--dry-run`, which writes no lock, cannot give it. A repository
   the lock already held at two revs, or one repin did not move, is not
   refused.
+- Refused (exit 48, nothing written, `local-pins-repin-behind-pin`): the
+  checkout's HEAD is an ancestor of the rev already pinned, so repinning would
+  move the pin backwards (the checkout was not fast-forwarded). The message
+  names the repository, the pin, the checkout's HEAD and path; fetch and
+  fast-forward the checkout, then repin. With `--stage` the pin is left, the
+  message is one stderr line, and the exit is 0. A checkout that has diverged
+  from the pin (neither an ancestor nor a descendant), or one that lacks the
+  pin's commit, is pinned as before.
 - `cargo update` failing (exit 32, `local-pins-repin-lock-failed`) puts every
   file back.
 - `--stage` runs `git add` on exactly the files repin changed (the manifests,

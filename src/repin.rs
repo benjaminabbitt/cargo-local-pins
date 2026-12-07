@@ -12,7 +12,7 @@ pub struct Change {
 }
 
 /// `manifest` with the `rev` of every git dependency whose URL `newrev`
-/// names a rev for, and the pins moved. Every dependency table is read:
+/// names a rev for (given the pin it would replace), and the pins moved. Every dependency table is read:
 /// `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, each
 /// `[target.*]` one, and `[workspace.dependencies]`, in inline or table
 /// form. A git dependency with no `rev` (a branch or tag) is left alone, as
@@ -20,7 +20,7 @@ pub struct Change {
 /// spacing included, is kept.
 pub fn rewrite_revs(
     manifest: &str,
-    newrev: impl Fn(&str) -> Option<String>,
+    newrev: impl Fn(&str, &str) -> Option<String>,
 ) -> Result<(String, Vec<Change>), toml_edit::TomlError> {
     let mut doc: toml_edit::DocumentMut = manifest.parse()?;
     let mut changes = Vec::new();
@@ -68,13 +68,14 @@ pub fn rewrite_revs(
             let Some(url) = dep.get("git").and_then(|g| g.as_str()) else {
                 continue;
             };
-            let Some(new) = newrev(url) else {
-                continue;
-            };
+            let url = url.to_string();
             let Some(rev) = dep.get_mut("rev") else {
                 continue;
             };
             let Some(old) = rev.as_str().map(str::to_string) else {
+                continue;
+            };
+            let Some(new) = newrev(&url, &old) else {
                 continue;
             };
             if old == new {
@@ -178,6 +179,14 @@ pub fn inspect(path: &Path, url: &str) -> Inspection {
     }
 }
 
+/// Whether `head`, the checkout's HEAD, is a strict ancestor of `pin`: the
+/// checkout has not caught up with a pin made from a newer one. False when
+/// the checkout lacks the pin's commit, where ancestry cannot be told.
+pub fn is_behind(path: &Path, head: &str, pin: &str) -> bool {
+    let is_ancestor = |a: &str, b: &str| git_ok(path, &["merge-base", "--is-ancestor", a, b]);
+    is_ancestor(head, pin) && !is_ancestor(pin, head)
+}
+
 /// The remote branch HEAD is judged against: the default branch of the
 /// remote whose URL is the dependency's, as `remote/branch` and its tip.
 fn upstream(path: &Path, url: &str) -> Option<(String, String)> {
@@ -236,7 +245,7 @@ mod tests {
     const NEW: &str = "2222222222222222222222222222222222222222";
     const URL: &str = "https://github.com/o/lib";
 
-    fn to_new(url: &str) -> Option<String> {
+    fn to_new(url: &str, _pin: &str) -> Option<String> {
         (crate::gitremote::canonical(url) == crate::gitremote::canonical(URL))
             .then(|| NEW.to_string())
     }

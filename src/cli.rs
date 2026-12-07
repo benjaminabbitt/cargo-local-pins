@@ -21,6 +21,7 @@
 //! terminal, as the family's envelope for answers and failures alike);
 //! `loadout` speaks only yaml.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
@@ -1145,6 +1146,7 @@ fn run_repin(args: &RepinArgs, voice: &Voice) -> Result<(), Failure> {
     // What each repository's chosen checkout is; refuse before any write.
     let mut warnings: Vec<Warning> = Vec::new();
     let mut heads: BTreeMap<String, String> = BTreeMap::new();
+    let mut checkouts: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
     let mut local: Vec<(String, PathBuf)> = Vec::new();
     for (repo, choice) in &choices {
         let Choice::Chosen(checkout, _) = choice else {
@@ -1184,13 +1186,14 @@ fn run_repin(args: &RepinArgs, voice: &Voice) -> Result<(), Failure> {
         };
         if let Some(detail) = detail {
             let warning = Warning::UnpushedHead {
-                repo: name,
+                repo: name.clone(),
                 rev: seen.head.clone(),
                 detail,
             };
             warnings.push(warning);
         }
         let key = canonical(&repo.url).unwrap_or_else(|| repo.url.clone());
+        checkouts.insert(key.clone(), (name, checkout.path.clone()));
         heads.insert(key, seen.head);
         local.push((repo.url.clone(), checkout.path.clone()));
     }
@@ -1200,13 +1203,31 @@ fn run_repin(args: &RepinArgs, voice: &Voice) -> Result<(), Failure> {
 
     // The new text of every manifest that pins one of them.
     let mut edits: Vec<(PathBuf, Vec<u8>, String)> = Vec::new();
+    let behind: RefCell<Vec<Error>> = RefCell::new(Vec::new());
     let mut packages: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for manifest in &manifests {
         let old = fs::read_to_string(manifest).map_err(|e| io("reading a manifest", e))?;
-        let (new, changes) = repin::rewrite_revs(&old, |url| heads.get(&canonical(url)?).cloned())
-            .map_err(|e| Error::BadCargoConfig {
-                detail: format!("{}: {e}", manifest.display()),
-            })?;
+        let (new, changes) = repin::rewrite_revs(&old, |url, pin| {
+            let key = canonical(url)?;
+            let head = heads.get(&key)?;
+            let (repo, path) = checkouts.get(&key)?;
+            if repin::is_behind(path, head, pin) {
+                let refusal = Error::RepinBehindPin {
+                    repo: repo.clone(),
+                    pin: pin.to_string(),
+                    head: head.clone(),
+                    path: path.display().to_string(),
+                };
+                if !behind.borrow().contains(&refusal) {
+                    behind.borrow_mut().push(refusal);
+                }
+                return None;
+            }
+            Some(head.clone())
+        })
+        .map_err(|e| Error::BadCargoConfig {
+            detail: format!("{}: {e}", manifest.display()),
+        })?;
         for c in changes {
             packages
                 .entry(c.package.clone())
@@ -1221,6 +1242,16 @@ fn run_repin(args: &RepinArgs, voice: &Voice) -> Result<(), Failure> {
         }
         if new != old {
             edits.push((manifest.clone(), old.into_bytes(), new));
+        }
+    }
+    let mut behind = behind.into_inner();
+    if !behind.is_empty() {
+        if !args.stage {
+            return Err(behind.swap_remove(0).into());
+        }
+        // The hook form: the commit goes on with the pins it has.
+        for refusal in &behind {
+            let _ = voice.say(Said::Notice(refusal), &mut io::stderr());
         }
     }
     if args.dry_run {

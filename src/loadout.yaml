@@ -69,7 +69,9 @@ run:
           that would leave the lock holding a repinned repository at more than
           one rev because a dependency still pins the old one: repin that
           dependency first (with `--stage` it leaves the pins and says so, exit
-          0). `--dry-run` writes no lock and cannot say. `--stage` `git add`s exactly the
+          0). It refuses (`repin-behind-pin`, exit 48) a checkout whose HEAD is an
+          ancestor of the current pin (fetch and fast-forward it); `--stage`
+          leaves the pin and says so, exit 0. `--dry-run` writes no lock and cannot say. `--stage` `git add`s exactly the
           files it changed. With local pins applied it leaves an unpatched lock.
         - `cargo local-pins --reapply` is apply for a git hook: it acts on the
           target set (so a fresh worktree with no patch file is patched from
