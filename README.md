@@ -185,7 +185,9 @@ checkout keeps its pin.
   file back.
 - `--stage` runs `git add` on exactly the files repin changed (the manifests,
   and `Cargo.lock` when git tracks it), so it works as a pre-commit hook under
-  any hook manager. It never prompts.
+  any hook manager. It never prompts, and says each pin it moved in one stderr
+  line (`local-pins: repinned dep 0123abcd -> 4567ef01`), whatever the format,
+  so a commit never repins unnoticed.
 
 ### With local pins applied
 
@@ -277,8 +279,11 @@ left alone.
 Git exports `GIT_DIR` and its siblings into every hook, including in a linked
 worktree. The verbs clear them before each git call (and before running cargo),
 so each call is located only by its own directory and no `env -u GIT_DIR`
-wrapper is needed. The one they keep is `GIT_INDEX_FILE` for `--stage`, so the
-pins land in the index the commit is being made from.
+wrapper is needed. The one they keep is `GIT_INDEX_FILE`, where they read or
+write the index: `repin --stage` puts the pins into the index the commit is
+being made from, and `check` reads the staged locks from that same index (for
+`git commit -a` or `git commit <paths>` it is a temporary one, not
+`.git/index`).
 
 The verbs know nothing of any hook manager. Wire them in either of these ways.
 This repository's own `lefthook.yml` does exactly this, like any consumer.
@@ -338,6 +343,13 @@ cargo local-pins --reapply || true
 staged whenever a patch is applied, so a `git commit -a` cannot take a patched
 one. `cargo local-pins check` is not a second hook command; it is a manual and
 CI check that no staged or committed `Cargo.lock` was rewritten by a patch.
+
+`check` reads every `Cargo.lock` git tracks, not only the project's own: the
+patch reaches any cargo project nested in the tree (a test fixture crate with
+its own lock), and building one there (an editor does) writes the patch into
+its lock, as `[[patch.unused]]` entries or path-resolved packages. The refusal
+names each lock and how to put it back: `cargo local-pins clear` for the
+project's own, `git restore` for a nested one.
 
 ## JSON output
 

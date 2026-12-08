@@ -152,6 +152,201 @@ fn test_check_after_clear_passes() {
     f.local_pins(&["check"]).success();
 }
 
+// ---- the index a git hook is handed -------------------------------------------
+//
+// `git commit -a` and `git commit <paths>` run pre-commit against a temporary
+// index, named by GIT_INDEX_FILE; that index is what gets committed, and it
+// is the one `repin --stage` writes. `check` read the on-disk index instead:
+// it refused a commit repin had made clean, and passed one it had not.
+
+impl Fx {
+    /// A second index, at `tmp/hook-index`: HEAD's tree, then `add` staged.
+    fn hook_index(&self, add: &[&str]) -> PathBuf {
+        let index = self.tmp.path().join("hook-index");
+        let mut steps = vec![vec!["read-tree", "HEAD"]];
+        if !add.is_empty() {
+            steps.push([&["add", "--"][..], add].concat());
+        }
+        for args in steps {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&self.consumer)
+                .args(&args)
+                .env("GIT_INDEX_FILE", &index)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        index
+    }
+
+    /// `check` as a git hook runs it: handed `index` by GIT_INDEX_FILE.
+    fn check_in_hook(&self, index: &std::path::Path) -> assert_cmd::assert::Assert {
+        self.cmd("cargo-local-pins")
+            .args(["local-pins", "--format", "text", "check"])
+            .env("GIT_INDEX_FILE", index)
+            .assert()
+    }
+}
+
+#[test]
+fn test_check_refuses_a_patched_lock_in_the_index_the_hook_is_handed() {
+    let f = Fx::new();
+    f.apply();
+    // The on-disk index keeps the committed, unpatched lock.
+    let index = f.hook_index(&["Cargo.lock"]);
+
+    f.check_in_hook(&index)
+        .code(48)
+        .stderr(predicate::str::contains(errmsg::PATCHED_LOCK));
+}
+
+#[test]
+fn test_check_passes_an_unpatched_lock_in_the_hook_index_whatever_the_on_disk_index_holds() {
+    let f = Fx::new();
+    f.apply();
+    git(&f.consumer, &["add", "Cargo.lock"]);
+    // What `repin --stage` leaves: the unpatched lock in the hook's index.
+    let index = f.hook_index(&[]);
+
+    f.check_in_hook(&index).success();
+}
+
+// ---- a Cargo.lock nested in the repository ------------------------------------
+//
+// Found in illuminated-review: the patch `.cargo/config.toml` includes also
+// reaches a cargo project nested in the repository's tree (a test fixture
+// crate with its own committed lock). Built there (rust-analyzer did it),
+// cargo writes the patch into the nested lock, and `check` let it through.
+
+const NESTED: &str = "fixtures/rust_crate";
+const NESTED_LOCK: &str = "fixtures/rust_crate/Cargo.lock";
+
+impl Fx {
+    /// Cargo, with this fixture's CARGO_HOME, run in `rel` under the consumer.
+    fn cargo_in(&self, rel: &str, args: &[&str]) {
+        let out = std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".into()))
+            .args(args)
+            .current_dir(self.consumer.join(rel))
+            .env("CARGO_HOME", self.tmp.path().join("cargo-home"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "cargo {args:?} in {rel}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A committed crate at [`NESTED`], with its own committed lock, taking
+    /// `deps` (a `[dependencies]` body).
+    fn nested_crate(&self, deps: &str) {
+        let dir = self.consumer.join(NESTED);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [dependencies]\n{deps}"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+        self.cargo_in(NESTED, &["generate-lockfile"]);
+        git(&self.consumer, &["add", "-A"]);
+        git(&self.consumer, &["commit", "-q", "-m", "fixture"]);
+    }
+
+    /// With the patch applied, cargo resolves the nested crate (as an editor
+    /// does) and so writes the patch's traces into its lock.
+    fn trace_nested_lock(&self) -> String {
+        self.cargo_in(NESTED, &["metadata", "--format-version", "1"]);
+        std::fs::read_to_string(self.consumer.join(NESTED_LOCK)).unwrap()
+    }
+}
+
+#[test]
+fn test_check_staged_nested_lock_with_unused_patch_entries_is_refused_naming_it() {
+    let f = Fx::new();
+    f.nested_crate("");
+    f.apply();
+    let lock = f.trace_nested_lock();
+    assert!(lock.contains("[[patch.unused]]"), "fixture: {lock}");
+    git(&f.consumer, &["add", NESTED_LOCK]);
+
+    f.local_pins(&["check"]).code(48).stderr(
+        predicate::str::contains(errmsg::PATCHED_LOCK)
+            .and(predicate::str::contains(NESTED_LOCK))
+            .and(predicate::str::contains("dep"))
+            .and(predicate::str::contains("git restore")),
+    );
+}
+
+#[test]
+fn test_check_committed_nested_lock_with_unused_patch_entries_is_refused_naming_it() {
+    let f = Fx::new();
+    f.nested_crate("");
+    f.apply();
+    f.trace_nested_lock();
+    git(&f.consumer, &["add", NESTED_LOCK]);
+    git(&f.consumer, &["commit", "-q", "-m", "oops"]);
+
+    f.local_pins(&["check"]).code(48).stderr(
+        predicate::str::contains(errmsg::PATCHED_LOCK).and(predicate::str::contains(NESTED_LOCK)),
+    );
+}
+
+#[test]
+fn test_check_staged_nested_lock_resolving_a_pinned_crate_from_a_path_says_how_to_restore_it() {
+    let f = Fx::new();
+    let upstream = format!("file://{}", f.tmp.path().join("upstream").display());
+    let rev = git(&f.tmp.path().join("upstream"), &["rev-parse", "HEAD"]);
+    f.nested_crate(&format!(
+        "dep = {{ git = \"{upstream}\", rev = \"{rev}\" }}\n"
+    ));
+    f.apply();
+    let lock = f.trace_nested_lock();
+    assert!(!lock.contains("source = \"git+"), "fixture: {lock}");
+    git(&f.consumer, &["add", NESTED_LOCK]);
+
+    // The root lock's remedy (`clear`) does not reach a nested lock.
+    f.local_pins(&["check"]).code(48).stderr(
+        predicate::str::contains(errmsg::PATCHED_LOCK)
+            .and(predicate::str::contains(NESTED_LOCK))
+            .and(predicate::str::contains("git restore")),
+    );
+}
+
+#[test]
+fn test_check_nested_lock_traced_only_in_the_working_tree_passes() {
+    let f = Fx::new();
+    f.nested_crate("");
+    f.apply();
+    f.trace_nested_lock();
+
+    // The traces are neither staged nor committed.
+    f.local_pins(&["check"]).success();
+}
+
+#[test]
+fn test_hook_denies_commit_with_a_staged_nested_lock_holding_unused_patches() {
+    let f = Fx::new();
+    f.nested_crate("");
+    f.apply();
+    f.trace_nested_lock();
+    git(&f.consumer, &["add", NESTED_LOCK]);
+
+    let reason = denied(&f.hook("git commit -m wip", &f.consumer)).expect("denied");
+
+    assert!(reason.contains(NESTED_LOCK), "{reason}");
+}
+
 /// A repo whose root workspace member is named `dep`, while a sibling
 /// manifest elsewhere in the repo declares a git dependency named `dep`. The
 /// lock is the unpatched one cargo writes: the member has no `source`.
@@ -231,6 +426,28 @@ fn test_check_reports_json_off_a_terminal() {
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
 
     assert_eq!(v["error"]["code"], "local-pins-patched-lock");
+}
+
+#[test]
+fn test_check_nested_lock_refusal_is_the_patched_lock_code_and_names_the_lock_in_json() {
+    let f = Fx::new();
+    f.nested_crate("");
+    f.apply();
+    f.trace_nested_lock();
+    git(&f.consumer, &["add", NESTED_LOCK]);
+
+    let out = f
+        .cmd("cargo-local-pins")
+        .args(["local-pins", "check", "--format", "json"])
+        .assert()
+        .code(48)
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+
+    assert_eq!(v["error"]["code"], "local-pins-patched-lock", "{v}");
+    assert!(v["error"].to_string().contains(NESTED_LOCK), "{v}");
 }
 
 // ---- the pre-tool hook ------------------------------------------------------

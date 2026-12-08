@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::cargo_config::PATCH_FILE;
 use crate::error::Error;
 
 /// Where a lock is read from.
@@ -90,49 +91,70 @@ pub fn manifest_package_name(manifest: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The `declared` git packages `lock` holds with no git source: what a
-/// local-pins patch leaves behind. A declared package the lock does not
-/// hold at all (not yet resolved) is no problem.
+/// The `declared` git packages `lock` carries a local-pins patch for: held
+/// with no git source (the patch resolved them from a path), or listed as an
+/// unused patch with no source (the patch reached a project that uses none of
+/// them, and cargo recorded it). A declared package the lock does not hold
+/// at all (not yet resolved) is no problem, nor is an unused patch from git.
 pub fn patched_in_lock(declared: &BTreeSet<String>, lock: &str) -> Vec<String> {
     let Ok(doc) = lock.parse::<toml_edit::DocumentMut>() else {
         return Vec::new();
     };
+    let entries = |table: Option<&toml_edit::Item>| {
+        table
+            .and_then(|t| t.as_array_of_tables())
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                let name = p.get("name")?.as_str()?.to_string();
+                let source = p.get("source").and_then(|s| s.as_str()).map(str::to_string);
+                Some((name, source))
+            })
+            .collect::<Vec<_>>()
+    };
     let mut from_git = BTreeSet::new();
     let mut held = BTreeSet::new();
-    for p in doc
-        .get("package")
-        .and_then(|p| p.as_array_of_tables())
-        .into_iter()
-        .flatten()
-    {
-        let Some(name) = p.get("name").and_then(|n| n.as_str()) else {
-            continue;
-        };
-        held.insert(name.to_string());
-        if p.get("source")
-            .and_then(|s| s.as_str())
-            .is_some_and(|s| s.starts_with("git+"))
-        {
-            from_git.insert(name.to_string());
+    for (name, source) in entries(doc.get("package")) {
+        if source.is_some_and(|s| s.starts_with("git+")) {
+            from_git.insert(name.clone());
         }
+        held.insert(name);
     }
+    let unused_paths: BTreeSet<String> = entries(doc.get("patch").and_then(|p| p.get("unused")))
+        .into_iter()
+        .filter(|(_, source)| source.is_none())
+        .map(|(name, _)| name)
+        .collect();
     declared
         .iter()
-        .filter(|n| held.contains(*n) && !from_git.contains(*n))
+        .filter(|n| (held.contains(*n) && !from_git.contains(*n)) || unused_paths.contains(*n))
         .cloned()
         .collect()
 }
 
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = crate::git::git(dir).args(args).output().ok()?;
+fn run(mut cmd: std::process::Command, args: &[&str]) -> Option<String> {
+    let out = cmd.args(args).output().ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The repository's tracked files named `name`, relative to its top.
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    run(crate::git::git(dir), args)
+}
+
+/// [`git`] reading the index a git hook was handed (`GIT_INDEX_FILE`, a
+/// temporary one for `git commit -a` or `git commit <paths>`): the index the
+/// commit is made from, and the one `repin --stage` writes. Outside a hook,
+/// the repository's own index.
+fn git_index(dir: &Path, args: &[&str]) -> Option<String> {
+    run(crate::git::git_staging(dir), args)
+}
+
+/// The tracked files named `name` in the index [`git_index`] reads,
+/// relative to the repository's top.
 fn tracked(top: &Path, name: &str) -> Vec<String> {
-    git(top, &["ls-files", "-z", "--", name, &format!("**/{name}")])
+    git_index(top, &["ls-files", "-z", "--", name, &format!("**/{name}")])
         .map(|out| {
             out.split('\0')
                 .filter(|f| !f.is_empty())
@@ -144,15 +166,36 @@ fn tracked(top: &Path, name: &str) -> Vec<String> {
 
 fn read_lock(top: &Path, rel: &str, place: Place) -> Option<String> {
     match place {
-        Place::Staged => git(top, &["show", &format!(":{rel}")]),
+        Place::Staged => git_index(top, &["show", &format!(":{rel}")]),
         Place::Head => git(top, &["show", &format!("HEAD:{rel}")]),
         Place::WorkTree => std::fs::read_to_string(top.join(rel)).ok(),
     }
 }
 
+/// How to put `rel` back, found carrying the patch at `place`. The lock of
+/// the project the patch belongs to (beside its `.cargo/local-pins.toml`)
+/// has `clear`; any other, a project nested in the tree, has git.
+fn remedy(top: &Path, rel: &str, place: Place) -> String {
+    let dir = Path::new(rel).parent().unwrap_or(Path::new(""));
+    if top.join(dir).join(".cargo").join(PATCH_FILE).exists() {
+        return format!("run `cargo local-pins clear` and stage {rel} again");
+    }
+    match place {
+        Place::Head => format!(
+            "restore it from a commit the patch had not reached: \
+             `git restore --source=<commit> --staged --worktree -- {rel}`, and commit it"
+        ),
+        Place::Staged | Place::WorkTree => {
+            format!("restore it: `git restore --source=HEAD --staged --worktree -- {rel}`")
+        }
+    }
+}
+
 /// Refuse when the repository holding `dir` has a Cargo.lock, at any of
-/// `places`, that resolves a git dependency its manifests declare from a
-/// path. Outside a git repository there is nothing to check.
+/// `places`, that carries a local-pins patch for a git dependency its
+/// manifests declare ([`patched_in_lock`]): its own lock, or that of a
+/// project nested in its tree, which the patch reaches too. Outside a git
+/// repository there is nothing to check.
 pub fn check(dir: &Path, places: &[Place]) -> Result<(), Error> {
     let Some(top) = git(dir, &["rev-parse", "--show-toplevel"]) else {
         return Ok(());
@@ -184,7 +227,12 @@ pub fn check(dir: &Path, places: &[Place]) -> Result<(), Error> {
             };
             let names = patched_in_lock(&declared, &lock);
             if !names.is_empty() {
-                found.push(format!("{rel} {}: {}", place.describe(), names.join(", ")));
+                found.push(format!(
+                    "{rel} {}: {} ({})",
+                    place.describe(),
+                    names.join(", "),
+                    remedy(&top, &rel, place)
+                ));
             }
         }
     }
@@ -550,6 +598,33 @@ mod tests {
             patched_in_lock(&names(&["a", "b", "absent"]), lock),
             vec!["a".to_string()]
         );
+    }
+
+    // Found in illuminated-review: a fixture crate nested in the repository
+    // was built under the patch it inherits from `.cargo/config.toml`, uses
+    // none of the patched crates, and cargo recorded each one as an unused
+    // path patch in the fixture's own lock.
+    #[test]
+    fn test_patched_in_lock_names_declared_packages_in_unused_patch_entries() {
+        let lock = "version = 4\n\n\
+            [[package]]\nname = \"fixture\"\nversion = \"0.1.0\"\n\n\
+            [[patch.unused]]\nname = \"a\"\nversion = \"0.1.0\"\n";
+
+        assert_eq!(
+            patched_in_lock(&names(&["a", "b"]), lock),
+            vec!["a".to_string()]
+        );
+    }
+
+    // An unused patch with a git source is no local path, and one naming no
+    // git dependency of the repository is the project's own committed patch.
+    #[test]
+    fn test_patched_in_lock_ignores_unused_patch_entries_with_a_git_source_or_undeclared() {
+        let lock = "version = 4\n\n\
+            [[patch.unused]]\nname = \"a\"\nversion = \"0.1.0\"\nsource = \"git+u?rev=1#1\"\n\n\
+            [[patch.unused]]\nname = \"vendored\"\nversion = \"0.1.0\"\n";
+
+        assert!(patched_in_lock(&names(&["a"]), lock).is_empty());
     }
 
     #[test]

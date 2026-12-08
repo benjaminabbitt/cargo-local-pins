@@ -14,8 +14,7 @@ pub const PATCH_NOT_USED: &str = "cargo did not use a generated patch";
 
 /// Not an error: the report's note on a checkout older than the pin.
 pub const BEHIND_PIN: &str = "is behind the pinned version";
-pub const PATCHED_LOCK: &str =
-    "Cargo.lock resolves git dependencies from a local path, not their pins";
+pub const PATCHED_LOCK: &str = "carries the local-pins patch (local paths), not the pins";
 /// Not an error: the report's note that apply edited a config file.
 pub const INCLUDE_ADDED: &str =
     "added the optional include of local-pins.toml to .cargo/config.toml";
@@ -39,6 +38,8 @@ pub const NOTHING_TO_DO: &str =
 pub const EDITED_TRACKED: &str = "edited tracked files (commit them or revert)";
 /// Not an error: the one stderr line of `repin` with no name and no target set.
 pub const REPIN_NO_TARGET: &str = "nothing to repin: no dependency is configured for this project and no patch is applied here; name them: `repin NAME...`, or set targets with `config add`";
+/// Not an error: the stderr line of `repin --stage` for each pin it moved.
+pub const REPINNED: &str = "repinned";
 /// Not an error: the stderr line of a hook form that skipped a dependency.
 pub const SKIPPED_AMBIGUOUS: &str =
     "several checkouts match: pick one with --pick, `config add`, or pair a branch";

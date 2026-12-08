@@ -1293,8 +1293,33 @@ fn run_repin(args: &RepinArgs, voice: &Voice) -> Result<(), Failure> {
         }
         git_add(&root, &files)?;
         report.staged = files;
+        // The hook form: a commit must not move a pin unnoticed. Stderr, so
+        // it is seen whatever the format (a hook's stdout is no terminal).
+        for line in moved_pin_lines(&report.repinned) {
+            eprintln!("{line}");
+        }
     }
     emit(voice, &report)
+}
+
+/// One line per pin moved, a pin repinned in several manifests once.
+fn moved_pin_lines(rows: &[RepinRow]) -> Vec<String> {
+    let short = |rev: &str| rev[..rev.len().min(8)].to_string();
+    let moved: BTreeSet<(&str, &str, &str)> = rows
+        .iter()
+        .map(|r| (r.package.as_str(), r.old.as_str(), r.new.as_str()))
+        .collect();
+    moved
+        .into_iter()
+        .map(|(package, old, new)| {
+            format!(
+                "local-pins: {} {package} {} -> {}",
+                errmsg::REPINNED,
+                short(old),
+                short(new)
+            )
+        })
+        .collect()
 }
 
 /// What a split reads as in the refusal: the repository, its revs, and who
@@ -2524,7 +2549,9 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{BehindPin, Context, Picks, Repo, behind_pin, config, locate};
+    use super::{
+        BehindPin, Context, Picks, RepinRow, Repo, behind_pin, config, locate, moved_pin_lines,
+    };
     use crate::config::Entry;
     use crate::scan::Search;
     use std::collections::BTreeMap;
@@ -2634,6 +2661,20 @@ mod tests {
             .collect();
         labels.sort();
         labels
+    }
+
+    #[test]
+    fn test_moved_pin_lines_says_a_pin_moved_in_several_manifests_once() {
+        let row = |file: &str, package: &str| RepinRow {
+            file: file.into(),
+            package: package.into(),
+            old: "0123456789abcdef".into(),
+            new: "fedcba9876543210".into(),
+        };
+
+        let lines = moved_pin_lines(&[row("a/Cargo.toml", "dep"), row("b/Cargo.toml", "dep")]);
+
+        assert_eq!(lines, ["local-pins: repinned dep 01234567 -> fedcba98"]);
     }
 
     #[test]

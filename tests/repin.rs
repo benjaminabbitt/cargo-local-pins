@@ -633,6 +633,55 @@ fn test_repin_stage_when_up_to_date_stages_nothing() {
     assert!(f.staged().is_empty());
 }
 
+// A commit must not repin unnoticed: the hook form names each move.
+#[test]
+fn test_repin_stage_that_moves_a_pin_says_so_in_one_stderr_line_naming_the_dependency_and_both_revs()
+ {
+    let f = Fx::new();
+    let head = f.advance_pushed();
+
+    let stderr = stderr_of(f.repin(&["--stage"]).success());
+
+    assert_eq!(stderr.trim_end().lines().count(), 1, "{stderr}");
+    assert!(stderr.contains("dep"), "{stderr}");
+    assert!(stderr.contains(&f.first[..8]), "old rev: {stderr}");
+    assert!(stderr.contains(&head[..8]), "new rev: {stderr}");
+}
+
+#[test]
+fn test_repin_stage_that_moves_nothing_says_nothing_on_stderr() {
+    let f = Fx::new();
+
+    let stderr = stderr_of(f.repin(&["--stage"]).success());
+
+    assert_eq!(stderr, "");
+}
+
+// The hook's own case: git gives the hook no terminal, so the format is json
+// (the report on stdout), and the move must still be said on stderr.
+#[test]
+fn test_repin_stage_off_a_terminal_still_says_the_move_on_stderr() {
+    let f = Fx::new();
+    let head = f.advance_pushed();
+    let search = f.search();
+
+    let out = Command::cargo_bin("cargo-local-pins")
+        .unwrap()
+        .args(["local-pins", "repin", "--stage", "--search-path"])
+        .arg(&search)
+        .current_dir(&f.consumer)
+        .env("XDG_CONFIG_HOME", f.tmp.path().join("xdg"))
+        .env("CARGO_HOME", f.tmp.path().join("cargo-home"))
+        .env_remove("RUST_LOG")
+        .assert()
+        .success();
+    let stderr = stderr_of(out);
+
+    assert_eq!(stderr.trim_end().lines().count(), 1, "{stderr}");
+    assert!(stderr.contains(&f.first[..8]), "old rev: {stderr}");
+    assert!(stderr.contains(&head[..8]), "new rev: {stderr}");
+}
+
 #[test]
 fn test_repin_stage_skips_an_untracked_lock_and_stages_the_manifest() {
     let f = Fx::new();

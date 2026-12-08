@@ -50,8 +50,9 @@ pub enum Error {
     PatchNotUsed {
         detail: String,
     },
-    /// A Cargo.lock to be committed or pushed resolves git dependencies
-    /// from a path; `detail` names the lock, where, and the packages.
+    /// A Cargo.lock to be committed or pushed carries the patch (a git
+    /// dependency resolved from a path, or an unused path patch); `detail`
+    /// names each lock, where, the packages, and how to restore it.
     PatchedLock {
         detail: String,
     },
