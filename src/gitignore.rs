@@ -26,6 +26,23 @@ pub fn ensure_ignored(existing: Option<&str>) -> Option<String> {
     Some(out)
 }
 
+/// The `.gitignore` text without the first line naming [`ENTRY`] (as
+/// [`ensure_ignored`] recognises it), or `None` when no line does.
+pub fn remove_ignored(existing: &str) -> Option<String> {
+    let unrooted = ENTRY.trim_start_matches('/');
+    let mut removed = false;
+    let mut out = String::with_capacity(existing.len());
+    for line in existing.split_inclusive('\n') {
+        let bare = line.trim();
+        if !removed && (bare == ENTRY || bare == unrooted) {
+            removed = true;
+            continue;
+        }
+        out.push_str(line);
+    }
+    removed.then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,6 +80,27 @@ mod tests {
         ] {
             assert_eq!(ensure_ignored(Some(existing)), None, "{existing:?}");
         }
+    }
+
+    #[test]
+    fn test_remove_ignored_takes_out_only_our_line() {
+        assert_eq!(
+            remove_ignored("/target\n/.cargo/local-pins.toml\n/dist\n").as_deref(),
+            Some("/target\n/dist\n")
+        );
+    }
+
+    #[test]
+    fn test_remove_ignored_undoes_ensure_ignored() {
+        for existing in ["", "/target\n"] {
+            let added = ensure_ignored(Some(existing)).unwrap();
+            assert_eq!(remove_ignored(&added).as_deref(), Some(existing));
+        }
+    }
+
+    #[test]
+    fn test_remove_ignored_without_our_line_is_none() {
+        assert_eq!(remove_ignored("/target\n# /.cargo/local-pins.toml\n"), None);
     }
 
     #[test]

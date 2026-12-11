@@ -146,7 +146,13 @@ fn test_unknown_format_is_refused() {
 fn test_ambiguity_off_a_terminal_is_a_json_failure_document_and_refused() {
     let f = Fx::new(&["dev/dep", "wt/dep"]);
 
-    let out = f.run(&["--yes"]).code(48).get_output().stdout.clone();
+    // Named, so the ambiguity is refused rather than skipped.
+    let out = f
+        .run(&["--yes", "dep"])
+        .code(48)
+        .get_output()
+        .stdout
+        .clone();
 
     let v = json(&out);
     assert_eq!(v["error"]["code"], "local-pins-ambiguous-checkout");
@@ -162,7 +168,7 @@ fn test_ambiguity_off_a_terminal_is_a_json_failure_document_and_refused() {
 fn test_failure_format_text_is_words_on_stderr() {
     let f = Fx::new(&["dev/dep", "wt/dep"]);
 
-    f.run(&["--format", "text", "--yes"])
+    f.run(&["--format", "text", "--yes", "dep"])
         .code(48)
         .stderr(predicate::str::contains("--pick").and(predicate::str::starts_with("{").not()));
 }

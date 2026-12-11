@@ -68,6 +68,59 @@ impl Fixture {
         self.cmd().args(args).assert()
     }
 
+    /// `apply` with `--search-path search/` and `extra`, as json.
+    fn apply_json(&self, extra: &[&str]) -> serde_json::Value {
+        let search = self.search();
+        let mut args = vec!["--search-path", search.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        self.json(&args)
+    }
+
+    /// The binary with `args`, as json: the envelope's `value`.
+    fn json(&self, args: &[&str]) -> serde_json::Value {
+        let out = Command::cargo_bin("cargo-local-pins")
+            .unwrap()
+            .args(["local-pins", "--format", "json"])
+            .args(args)
+            .current_dir(&self.consumer)
+            .env("XDG_CONFIG_HOME", self.tmp.path().join("xdg"))
+            .env("CARGO_HOME", self.tmp.path().join("cargo-home"))
+            .env_remove("RUST_LOG")
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let v: serde_json::Value = serde_json::from_slice(&out)
+            .unwrap_or_else(|e| panic!("not json ({e}): {}", String::from_utf8_lossy(&out)));
+        v["value"].clone()
+    }
+
+    /// Put the consumer on a branch no checkout is on, so branch pairing
+    /// chooses nothing and the rules after it decide.
+    fn unpair(&self) {
+        common::git(
+            &self.consumer,
+            &["checkout", "-q", "-b", "no-checkout-has-this"],
+        );
+    }
+
+    /// A linked worktree of the clone `label`, at `search/<worktree>` on a
+    /// new branch of the same name.
+    fn worktree(&self, label: &str, worktree: &str) {
+        common::git(
+            &self.clone_path(label),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                worktree,
+                self.clone_path(worktree).to_str().unwrap(),
+            ],
+        );
+    }
+
     fn read(&self, rel: &str) -> Option<String> {
         fs::read_to_string(self.consumer.join(rel)).ok()
     }
@@ -281,18 +334,79 @@ fn test_apply_from_a_workspace_member_writes_at_workspace_root() {
 // ---- multiple checkouts ----------------------------------------------------
 
 #[test]
-fn test_apply_multiple_checkouts_without_pick_fails_listing_them() {
+fn test_apply_multiple_checkouts_without_pick_skips_the_dependency_listing_them() {
     let f = Fixture::new(&["dev/dep", "wt/dep"]);
 
-    f.apply(&["--yes"]).failure().stderr(
-        predicate::str::contains("dev/dep")
+    f.apply(&["--yes"]).success().stdout(
+        predicate::str::contains("skip")
+            .and(predicate::str::contains("dev/dep"))
             .and(predicate::str::contains("wt/dep"))
-            .and(predicate::str::contains("--pick")),
+            .and(predicate::str::contains(errmsg::SKIPPED_AMBIGUOUS)),
     );
 
     assert_eq!(f.read(".cargo/local-pins.toml"), None);
     assert_eq!(f.read(".cargo/config.toml"), None);
     assert_eq!(f.read(".gitignore"), None);
+}
+
+#[test]
+fn test_apply_json_keeps_a_skipped_dependency_as_ambiguous_with_its_checkouts() {
+    let f = Fixture::new(&["dev/dep", "wt/dep"]);
+
+    let v = f.apply_json(&["--yes"]);
+
+    let kept = &v["kept"][0];
+    assert_eq!(kept["name"], "dep", "{v}");
+    assert_eq!(kept["reason"], "ambiguous", "{v}");
+    assert_eq!(
+        kept["checkouts"],
+        serde_json::json!(["dev/dep", "wt/dep"]),
+        "{v}"
+    );
+}
+
+// ---- a primary checkout and its worktrees ------------------------------------
+
+#[test]
+fn test_apply_primary_checkout_beats_its_own_worktrees() {
+    let f = Fixture::new(&["dep"]);
+    f.worktree("dep", "dep--a");
+    f.worktree("dep", "dep--b");
+    f.unpair();
+
+    let v = f.apply_json(&["--yes"]);
+
+    assert_eq!(v["patched"][0]["label"], "dep", "{v}");
+    assert_eq!(v["patched"][0]["rule"], "primary", "{v}");
+    assert_eq!(f.resolved_dep(), (f.clone_path("dep"), false));
+}
+
+#[test]
+fn test_apply_primary_rule_does_not_choose_between_independent_clones() {
+    let f = Fixture::new(&["dep", "other/dep"]);
+    f.worktree("dep", "dep--a");
+    f.unpair();
+
+    let v = f.apply_json(&["--yes"]);
+
+    assert_eq!(v["kept"][0]["reason"], "ambiguous", "{v}");
+    assert_eq!(
+        v["kept"][0]["checkouts"],
+        serde_json::json!(["dep", "dep--a", "other/dep"]),
+        "{v}"
+    );
+    assert_eq!(f.read(".cargo/local-pins.toml"), None);
+}
+
+#[test]
+fn test_apply_pick_still_chooses_a_worktree_over_its_primary() {
+    let f = Fixture::new(&["dep"]);
+    f.worktree("dep", "dep--a");
+    f.unpair();
+
+    f.apply(&["--yes", "--pick", "dep--a"]).success();
+
+    assert_eq!(f.resolved_dep(), (f.clone_path("dep--a"), false));
 }
 
 #[test]
@@ -412,13 +526,128 @@ fn test_clear_removes_patch_file_and_restores_git_source() {
     f.cmd().arg("clear").assert().success();
 
     assert_eq!(f.read(".cargo/local-pins.toml"), None);
-    assert!(
-        f.read(".cargo/config.toml")
-            .unwrap()
-            .contains("local-pins.toml"),
-        "include stays: it is optional"
-    );
     assert!(f.resolved_dep().1, "back on git");
+}
+
+#[test]
+fn test_clear_accepts_yes_short_and_long() {
+    for flag in ["-y", "--yes"] {
+        let f = Fixture::new(&["dev/dep"]);
+        f.apply(&["--yes"]).success();
+
+        f.cmd().args(["clear", flag]).assert().success();
+
+        assert_eq!(f.read(".cargo/local-pins.toml"), None, "{flag}");
+    }
+}
+
+#[test]
+fn test_clear_removes_the_config_and_gitignore_apply_created() {
+    let f = Fixture::new(&["dev/dep"]);
+    f.apply(&["--yes"]).success();
+
+    f.cmd().arg("clear").assert().success();
+
+    assert_eq!(f.read(".cargo/config.toml"), None);
+    assert_eq!(f.read(".gitignore"), None);
+    assert!(
+        !f.consumer.join(".cargo").exists(),
+        ".cargo was apply's: it goes"
+    );
+}
+
+#[test]
+fn test_clear_puts_an_existing_config_and_gitignore_back_to_their_text() {
+    let f = Fixture::new(&["dev/dep"]);
+    let config = "# team config\n[build]\njobs = 2\n";
+    fs::create_dir_all(f.consumer.join(".cargo")).unwrap();
+    fs::write(f.consumer.join(".cargo/config.toml"), config).unwrap();
+    fs::write(f.consumer.join(".gitignore"), "/target\n").unwrap();
+    f.apply(&["--yes"]).success();
+
+    f.cmd().arg("clear").assert().success();
+
+    assert_eq!(f.read(".cargo/config.toml").as_deref(), Some(config));
+    assert_eq!(f.read(".gitignore").as_deref(), Some("/target\n"));
+}
+
+#[test]
+fn test_clear_leaves_an_include_and_gitignore_line_that_were_there_before_apply() {
+    let f = Fixture::new(&["dev/dep"]);
+    let config = "include = [{ path = \"local-pins.toml\", optional = true }]\n";
+    let ignore = "/target\n/.cargo/local-pins.toml\n";
+    fs::create_dir_all(f.consumer.join(".cargo")).unwrap();
+    fs::write(f.consumer.join(".cargo/config.toml"), config).unwrap();
+    fs::write(f.consumer.join(".gitignore"), ignore).unwrap();
+    f.apply(&["--yes"]).success();
+
+    f.cmd().arg("clear").assert().success();
+
+    assert_eq!(f.read(".cargo/config.toml").as_deref(), Some(config));
+    assert_eq!(f.read(".gitignore").as_deref(), Some(ignore));
+}
+
+#[test]
+fn test_clear_after_a_second_apply_still_removes_what_the_first_added() {
+    let f = Fixture::new(&["dev/dep"]);
+    f.apply(&["--yes"]).success();
+    f.apply(&["--yes"]).success();
+
+    f.cmd().arg("clear").assert().success();
+
+    assert_eq!(f.read(".cargo/config.toml"), None);
+    assert_eq!(f.read(".gitignore"), None);
+}
+
+#[test]
+fn test_clear_keeps_edits_made_after_apply() {
+    let f = Fixture::new(&["dev/dep"]);
+    fs::create_dir_all(f.consumer.join(".cargo")).unwrap();
+    fs::write(f.consumer.join(".cargo/config.toml"), "[build]\njobs = 2\n").unwrap();
+    fs::write(f.consumer.join(".gitignore"), "/target\n").unwrap();
+    f.apply(&["--yes"]).success();
+    let mut config = f.read(".cargo/config.toml").unwrap();
+    config.push_str("\n[net]\nretry = 3\n");
+    fs::write(f.consumer.join(".cargo/config.toml"), config).unwrap();
+    let mut ignore = f.read(".gitignore").unwrap();
+    ignore.push_str("/dist\n");
+    fs::write(f.consumer.join(".gitignore"), ignore).unwrap();
+
+    f.cmd().arg("clear").assert().success();
+
+    let config = f.read(".cargo/config.toml").unwrap();
+    assert!(
+        config.contains("jobs = 2") && config.contains("retry = 3"),
+        "{config}"
+    );
+    assert!(!config.contains("local-pins.toml"), "{config}");
+    assert_eq!(f.read(".gitignore").as_deref(), Some("/target\n/dist\n"));
+}
+
+#[test]
+fn test_clear_json_lists_the_config_files_it_reverted() {
+    let f = Fixture::new(&["dev/dep"]);
+    f.apply(&["--yes"]).success();
+
+    let v = f.json(&["clear"]);
+
+    assert_eq!(
+        v["config_reverted"],
+        serde_json::json!([".cargo/config.toml", ".gitignore"]),
+        "{v}"
+    );
+}
+
+#[test]
+fn test_clear_twice_reverts_nothing_the_second_time() {
+    let f = Fixture::new(&["dev/dep"]);
+    f.apply(&["--yes"]).success();
+    f.cmd().arg("clear").assert().success();
+
+    let v = f.json(&["clear"]);
+
+    assert_eq!(v["config_reverted"], serde_json::json!([]), "{v}");
+    assert_eq!(f.read(".gitignore"), None);
 }
 
 #[test]

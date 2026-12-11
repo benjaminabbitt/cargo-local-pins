@@ -97,29 +97,41 @@ fn count(haystack: &str, needle: &str) -> usize {
     haystack.matches(needle).count()
 }
 
-// ---- ambiguity is reported per repository -----------------------------------
+// ---- an undecided repository is skipped, once, naming its crates ------------
 
 #[test]
-fn test_ambiguity_is_reported_once_per_repo_naming_its_crates() {
+fn test_unconfigured_run_skips_each_undecided_repo_once_naming_its_crates() {
     let f = Fx::new();
 
-    let out = f.run(&[]).failure().get_output().stderr.clone();
-    let stderr = String::from_utf8(out).unwrap();
+    let out = f.run(&[]).success().get_output().stdout.clone();
+    let stdout = String::from_utf8(out).unwrap();
 
-    assert_eq!(count(&stderr, errmsg::AMBIGUOUS_CHECKOUT), 1, "{stderr}");
+    assert_eq!(count(&stdout, errmsg::SKIPPED_AMBIGUOUS), 2, "{stdout}");
     assert_eq!(
-        count(&stderr, "dev/alpha"),
+        count(&stdout, "dev/alpha"),
         1,
-        "one block for alpha:\n{stderr}"
+        "one line for alpha:\n{stdout}"
     );
     assert_eq!(
-        count(&stderr, "dev/beta"),
+        count(&stdout, "dev/beta"),
         1,
-        "one block for beta:\n{stderr}"
+        "one line for beta:\n{stdout}"
     );
     assert!(
-        stderr.contains("alpha-core") && stderr.contains("alpha-extra"),
-        "{stderr}"
+        stdout.contains("alpha-core") && stdout.contains("alpha-extra"),
+        "{stdout}"
+    );
+    assert!(!f.patch_file_exists());
+}
+
+#[test]
+fn test_a_named_repo_with_several_checkouts_still_fails() {
+    let f = Fx::new();
+
+    f.run(&["alpha"]).code(48).stderr(
+        predicate::str::contains(errmsg::AMBIGUOUS_CHECKOUT)
+            .and(predicate::str::contains("dev/alpha"))
+            .and(predicate::str::contains("wt/alpha")),
     );
     assert!(!f.patch_file_exists());
 }
@@ -127,23 +139,28 @@ fn test_ambiguity_is_reported_once_per_repo_naming_its_crates() {
 // ---- picks ------------------------------------------------------------------
 
 #[test]
-fn test_pick_for_one_repo_leaves_another_ambiguous_not_unknown() {
+fn test_pick_for_one_repo_patches_it_and_skips_the_undecided_other() {
     let f = Fx::new();
 
     let out = f
         .run(&["--pick", "wt/alpha"])
-        .failure()
+        .success()
         .get_output()
-        .stderr
+        .stdout
         .clone();
-    let stderr = String::from_utf8(out).unwrap();
+    let stdout = String::from_utf8(out).unwrap();
 
-    assert!(!stderr.contains(errmsg::UNKNOWN_PICK), "{stderr}");
-    assert!(stderr.contains(errmsg::AMBIGUOUS_CHECKOUT), "{stderr}");
+    assert!(!stdout.contains(errmsg::UNKNOWN_PICK), "{stdout}");
+    assert_eq!(count(&stdout, errmsg::SKIPPED_AMBIGUOUS), 1, "{stdout}");
     assert!(
-        stderr.contains("dev/beta") && !stderr.contains("dev/alpha"),
-        "{stderr}"
+        stdout.contains("dev/beta") && !stdout.contains("dev/alpha"),
+        "{stdout}"
     );
+    assert_eq!(
+        f.patched_to("alpha-core"),
+        Some(f.checkout("wt/alpha", "alpha-core"))
+    );
+    assert_eq!(f.patched_to("beta-core"), None, "beta stays on its pin");
 }
 
 #[test]

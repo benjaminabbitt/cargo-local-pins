@@ -7,7 +7,7 @@
 //! cargo local-pins [NAME]... [--search-path DIR]... [--pick [KEY=]LABEL]... [--yes] [--dry-run] [--reapply]
 //! cargo local-pins repin [NAME]... [--search-path DIR]... [--pick [KEY=]LABEL]... [--stage] [--dry-run]
 //! cargo local-pins scan [--search-path DIR]...
-//! cargo local-pins clear
+//! cargo local-pins clear [--yes]
 //! cargo local-pins config add DEP --pick LABEL [--every-project]
 //! cargo local-pins config show [NAME]... [--pick [KEY=]LABEL]...
 //! cargo local-pins config search-path add DIR
@@ -33,7 +33,7 @@ use cli_support::{Failure, Said, Voice};
 use companion::{Asked, Version};
 use exit_code::Exit;
 use presentation::{Catalog, Format, Render, Typed};
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use tracing::info;
 
 use crate::cargo_config::{self, PATCH_FILE};
@@ -97,8 +97,13 @@ enum Cmd {
         #[command(flatten)]
         search: SearchArgs,
     },
-    /// Remove the generated patch file and restore Cargo.lock
-    Clear,
+    /// Remove the generated patch file, restore Cargo.lock, and take back the
+    /// include and the .gitignore line apply added
+    Clear {
+        /// Accepted as apply takes it; clear never asks
+        #[arg(long, short)]
+        yes: bool,
+    },
     /// Move each pinned `rev` (every manifest, and Cargo.lock) to the HEAD of a local checkout
     Repin(RepinArgs),
     /// The home config: which dependencies are developed locally, and which checkout each gets here
@@ -309,7 +314,7 @@ fn dispatch(cli: Cli, asked: Option<Asked>, voice: &Voice) -> Result<(), Failure
             }),
         ),
         Some(Cmd::Scan { search }) => run_scan(&search, voice),
-        Some(Cmd::Clear) => run_clear(voice),
+        Some(Cmd::Clear { yes: _ }) => run_clear(voice),
         Some(Cmd::Repin(args)) => run_repin(&args, voice),
         Some(Cmd::Config { cmd }) => run_config(&cmd, voice),
         Some(Cmd::Check) => run_check(voice),
@@ -724,7 +729,7 @@ struct ShownDependency {
     url: String,
     crates: Vec<String>,
     /// The rule that chose the checkout (`pick`, `patch`, `branch`,
-    /// `config-project`, `config-every-project`, `only-checkout`), or
+    /// `config-project`, `config-every-project`, `primary`, `only-checkout`), or
     /// `ambiguous` or `no-checkout` when none did.
     rule: String,
     checkout: Option<ShownCheckout>,
@@ -918,6 +923,9 @@ struct ClearReport {
     patch_file: String,
     /// The Cargo.lock put back as it was before the first patch, or null.
     restored_lock: Option<String>,
+    /// The config files whose edits by apply were taken back: the include
+    /// in `.cargo/config.toml`, the `.gitignore` entry.
+    config_reverted: Vec<&'static str>,
 }
 
 impl View for ClearReport {
@@ -936,6 +944,9 @@ impl Render for ClearReport {
         }
         if let Some(lock) = &self.restored_lock {
             writeln!(out, "restored {lock} as it was before patching")?;
+        }
+        for name in &self.config_reverted {
+            writeln!(out, "reverted {name} (took back what apply added)")?;
         }
         Ok(())
     }
@@ -959,14 +970,110 @@ fn run_clear(voice: &Voice) -> Result<(), Failure> {
         }
         _ => None,
     };
+    let config_reverted = revert_config_edits(&root)?;
     emit(
         voice,
         &ClearReport {
             removed,
             patch_file: patch_file.display().to_string(),
             restored_lock,
+            config_reverted,
         },
     )
+}
+
+/// What apply did to the config files, kept for `clear` beside the saved
+/// lock: per file, its text before apply's last edit (none: apply created
+/// it) and the text apply left.
+#[derive(Serialize, Deserialize, Default)]
+struct ConfigEdits {
+    files: BTreeMap<String, EditedFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct EditedFile {
+    before: Option<String>,
+    after: String,
+}
+
+fn config_edits_path(root: &Path) -> Option<PathBuf> {
+    state_dir(root).map(|dir| dir.join("config-edits.json"))
+}
+
+fn read_config_edits(root: &Path) -> ConfigEdits {
+    config_edits_path(root)
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Record that apply changed `name` from `before` to `after`, keeping the
+/// record of the other file. Nothing is kept outside a git checkout.
+fn record_config_edits(
+    root: &Path,
+    edits: Vec<(&'static str, Option<String>, String)>,
+) -> Result<(), Error> {
+    let Some(path) = config_edits_path(root) else {
+        return Ok(());
+    };
+    let mut record = read_config_edits(root);
+    for (name, before, after) in edits {
+        record
+            .files
+            .insert(name.to_string(), EditedFile { before, after });
+    }
+    let text = serde_json::to_string_pretty(&record).expect("the record serializes");
+    fs::create_dir_all(path.parent().unwrap_or(root))
+        .map_err(|e| io("recording the config edits", e))?;
+    fs::write(&path, text).map_err(|e| io("recording the config edits", e))
+}
+
+/// Take back what apply added to the config files, and nothing else: a file
+/// apply left untouched since is put back as it was; one edited since loses
+/// only apply's include or `.gitignore` line; one apply created is removed
+/// once nothing else is in it. `.cargo/`, left empty, goes too. Returns the
+/// files changed.
+fn revert_config_edits(root: &Path) -> Result<Vec<&'static str>, Error> {
+    let record = read_config_edits(root);
+    let mut reverted = Vec::new();
+    for name in [CARGO_CONFIG, GITIGNORE] {
+        let Some(edit) = record.files.get(name) else {
+            continue;
+        };
+        let path = root.join(name);
+        let Ok(current) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let target = if current == edit.after {
+            edit.before.clone()
+        } else {
+            let without = match name {
+                CARGO_CONFIG => cargo_config::remove_include(&current).ok().flatten(),
+                _ => gitignore::remove_ignored(&current),
+            };
+            match without {
+                None => continue,
+                Some(text) if edit.before.is_none() && text.trim().is_empty() => None,
+                Some(text) => Some(text),
+            }
+        };
+        match target {
+            Some(text) => fs::write(&path, text),
+            None => fs::remove_file(&path),
+        }
+        .map_err(|e| io(&format!("reverting {name}"), e))?;
+        reverted.push(name);
+    }
+    if let Some(path) = config_edits_path(root)
+        && path.exists()
+    {
+        fs::remove_file(&path).map_err(|e| io("removing the config edits record", e))?;
+    }
+    let dot_cargo = root.join(".cargo");
+    if fs::read_dir(&dot_cargo).is_ok_and(|mut d| d.next().is_none()) {
+        fs::remove_dir(&dot_cargo).map_err(|e| io("removing the empty .cargo", e))?;
+    }
+    Ok(reverted)
 }
 
 /// Where the workspace's Cargo.lock from before its first patch is kept:
@@ -974,6 +1081,12 @@ fn run_clear(voice: &Voice) -> Result<(), Failure> {
 /// not cleaned by `cargo clean`), under the workspace's path in the
 /// checkout. None outside a git checkout.
 fn saved_lock_path(root: &Path) -> Option<PathBuf> {
+    state_dir(root).map(|dir| dir.join("Cargo.lock"))
+}
+
+/// Where local-pins keeps a workspace's state between commands: inside the
+/// checkout's git directory, under the workspace's path in the checkout.
+fn state_dir(root: &Path) -> Option<PathBuf> {
     let git = |args: &[&str]| {
         let out = crate::git::git(root).args(args).output().ok()?;
         out.status
@@ -982,12 +1095,7 @@ fn saved_lock_path(root: &Path) -> Option<PathBuf> {
     };
     let git_dir = git(&["rev-parse", "--absolute-git-dir"])?;
     let prefix = git(&["rev-parse", "--show-prefix"])?;
-    Some(
-        PathBuf::from(git_dir)
-            .join("local-pins")
-            .join(prefix)
-            .join("Cargo.lock"),
-    )
+    Some(PathBuf::from(git_dir).join("local-pins").join(prefix))
 }
 
 // ---- repin -------------------------------------------------------------------
@@ -1654,7 +1762,8 @@ struct Repo {
 /// Which rule of the resolution order chose a checkout, first match wins:
 /// an explicit pick; the checkout this worktree is already patched to; a
 /// checkout on this worktree's own branch (pairing); the config's label for
-/// this project, then for every project; the only checkout there is.
+/// this project, then for every project; the main checkout among only it and
+/// its own linked worktrees; the only checkout there is.
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "kebab-case")]
 enum Rule {
@@ -1663,6 +1772,8 @@ enum Rule {
     Branch,
     ConfigProject,
     ConfigEveryProject,
+    /// The main checkout, among only it and its own linked worktrees.
+    Primary,
     OnlyCheckout,
     /// Chosen by the person at a prompt.
     Prompt,
@@ -1699,8 +1810,12 @@ struct BehindPin {
 struct KeptRow {
     name: String,
     url: String,
-    /// `no-checkout`, `not-in-checkout` (named), or `not-selected`.
+    /// `no-checkout`, `not-in-checkout` (named), `not-selected`, or
+    /// `ambiguous` (several checkouts and nothing chose: skipped).
     reason: &'static str,
+    /// For `ambiguous`, the label of every candidate checkout.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    checkouts: Vec<String>,
     #[serde(skip)]
     label: Option<String>,
 }
@@ -1751,7 +1866,24 @@ impl Render for ApplyReport {
                 )?;
             }
         }
-        for k in &self.kept {
+        let mut skipped: Vec<(&str, Vec<&str>, &[String])> = Vec::new();
+        for k in self.kept.iter().filter(|k| k.reason == "ambiguous") {
+            match skipped.iter_mut().find(|(url, ..)| *url == k.url) {
+                Some((_, crates, _)) => crates.push(&k.name),
+                None => skipped.push((&k.url, vec![&k.name], &k.checkouts)),
+            }
+        }
+        for (url, crates, checkouts) in skipped {
+            writeln!(
+                out,
+                "skip   {} (crates {}; {}): {}",
+                repo_name(url).unwrap_or_else(|| url.to_string()),
+                crates.join(", "),
+                errmsg::SKIPPED_AMBIGUOUS,
+                checkouts.join(", ")
+            )?;
+        }
+        for k in self.kept.iter().filter(|k| k.reason != "ambiguous") {
             match (k.reason, &k.label) {
                 ("not-in-checkout", Some(label)) => {
                     writeln!(out, "keep   {} (not found in {label})", k.name)?
@@ -1860,8 +1992,14 @@ fn plan_apply(args: &ApplyArgs) -> Result<ApplyReport, Failure> {
             eprintln!("{line}");
         }
     }
+    // A plain run in an unconfigured project offers every dependency: one
+    // that nothing decides is skipped, named with its checkouts, rather than
+    // failing the rest. A dependency named, configured or patched here was
+    // asked for, and stays refused.
+    let skip_undecided =
+        args.names.is_empty() && !args.reapply && consumer.labels.is_empty() && in_patch.is_empty();
     let ambiguous = ambiguous_lines(&choices, &picks);
-    if !ambiguous.is_empty() {
+    if !ambiguous.is_empty() && !skip_undecided {
         return Err(Error::AmbiguousCheckout { choices: ambiguous }.into());
     }
 
@@ -1883,7 +2021,14 @@ fn plan_apply(args: &ApplyArgs) -> Result<ApplyReport, Failure> {
                 },
                 None => match choice {
                     Choice::Chosen(c, rule) => Some((c.clone(), *rule)),
-                    Choice::NoCheckout | Choice::Ambiguous(_) => None,
+                    Choice::Ambiguous(list) => {
+                        report.kept.push(KeptRow {
+                            checkouts: list.iter().map(|c| c.label.clone()).collect(),
+                            ..kept(dep, "ambiguous", None)
+                        });
+                        continue;
+                    }
+                    Choice::NoCheckout => None,
                 },
             };
             let Some((checkout, rule)) = checkout else {
@@ -2209,6 +2354,7 @@ fn kept(dep: &GitDep, reason: &'static str, label: Option<&str>) -> KeptRow {
         name: dep.name.clone(),
         url: dep.url.clone(),
         reason,
+        checkouts: Vec::new(),
         label: label.map(str::to_string),
     }
 }
@@ -2231,7 +2377,8 @@ struct Context<'a> {
 /// checkouts; (2) the checkout this worktree is already patched to; (3) the
 /// checkout on this worktree's own branch (two of them are ambiguous);
 /// (4) the config's label for this project, then for every project; (5) the
-/// only checkout; else ambiguous.
+/// main checkout, when the rest are its own linked worktrees; (6) the only
+/// checkout; else ambiguous.
 fn choose<'p>(
     repo: &Repo,
     candidates: &[Checkout],
@@ -2300,11 +2447,44 @@ fn choose<'p>(
             _ => list = matched,
         }
     }
+    if let Some(main) = primary_among(&list) {
+        return Ok(Choice::Chosen(main.clone(), Rule::Primary));
+    }
     Ok(if list.len() == 1 {
         Choice::Chosen(list.remove(0), Rule::OnlyCheckout)
     } else {
         Choice::Ambiguous(list)
     })
+}
+
+/// The main checkout of `list`, when `list` is exactly one main checkout and
+/// linked worktrees of it: a crowd of worktrees beside the repository they
+/// branch from is not a choice between repositories.
+fn primary_among(list: &[Checkout]) -> Option<&Checkout> {
+    if list.len() < 2 {
+        return None;
+    }
+    let mut mains = list.iter().filter(|c| c.path.join(".git").is_dir());
+    let main = mains.next()?;
+    if mains.next().is_some() {
+        return None;
+    }
+    let main_git = fs::canonicalize(main.path.join(".git")).ok()?;
+    list.iter()
+        .filter(|c| c.path != main.path)
+        .all(|c| common_git_dir(&c.path).as_deref() == Some(main_git.as_path()))
+        .then_some(main)
+}
+
+/// The repository directory a linked worktree at `path` shares: its `.git`
+/// file names the worktree's own git directory, whose `commondir` names the
+/// shared one. None for anything else (a main checkout, a submodule).
+fn common_git_dir(path: &Path) -> Option<PathBuf> {
+    let dot_git = fs::read_to_string(path.join(".git")).ok()?;
+    let own = dot_git.trim().strip_prefix("gitdir:")?.trim();
+    let own = path.join(own);
+    let common = fs::read_to_string(own.join("commondir")).ok()?;
+    fs::canonicalize(own.join(common.trim())).ok()
 }
 
 /// The one of `list` an `applied` path is inside, when exactly one is.
@@ -2451,12 +2631,18 @@ fn config_edits(root: &Path) -> Result<Vec<(&'static str, PathBuf, String)>, Err
 /// edit shows in `git status` of a repository that never asked for it.
 fn ensure_include_and_ignore(root: &Path) -> Result<(), Error> {
     let mut edited_tracked: Vec<&str> = Vec::new();
+    let mut made = Vec::new();
     for (name, path, text) in config_edits(root)? {
-        let tracked = path.exists() && git_tracks(root, name);
-        fs::write(&path, text).map_err(|e| io(&format!("writing {name}"), e))?;
+        let before = fs::read_to_string(&path).ok();
+        let tracked = before.is_some() && git_tracks(root, name);
+        fs::write(&path, &text).map_err(|e| io(&format!("writing {name}"), e))?;
         if tracked {
             edited_tracked.push(name);
         }
+        made.push((name, before, text));
+    }
+    if !made.is_empty() {
+        record_config_edits(root, made)?;
     }
     if !edited_tracked.is_empty() {
         eprintln!(

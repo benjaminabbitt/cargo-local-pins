@@ -120,19 +120,24 @@ For each dependency, the first of these that decides wins:
    worktree, if exactly one (two are ambiguous; a detached `HEAD` pairs with
    nothing);
 4. the config's label for this project, else the `"*"` label;
-5. otherwise: the only checkout there is, or ambiguity: the hook forms
+5. the PRIMARY: when the checkouts left are one main checkout and only its own
+   linked worktrees, the main checkout;
+6. otherwise: the only checkout there is, or ambiguity: the hook forms
    (`--reapply`, `repin --stage`) skip that dependency with one stderr line
-   and carry on with the rest; interactive use prompts; a script without a
-   terminal is refused (exit 48).
+   and carry on with the rest; interactive use prompts; the plain
+   `cargo local-pins` of an unconfigured project (above) skips it with a
+   `skip` line naming every candidate and patches the rest; otherwise a script
+   without a terminal is refused (exit 48).
 
 `config show` names the rule (`pick`, `patch`, `branch`, `config-project`,
-`config-every-project`, `only-checkout`, or `ambiguous`).
+`config-every-project`, `primary`, `only-checkout`, or `ambiguous`).
 
 ## Apply
 
     cargo local-pins [NAME]... [--pick [KEY=]LABEL]... [--yes] [--dry-run]
     cargo local-pins scan        # the checkouts on the search path
-    cargo local-pins clear       # remove the patch; restore the pre-patch Cargo.lock
+    cargo local-pins clear       # remove the patch; restore the pre-patch Cargo.lock;
+                                 # take back the include and .gitignore line apply added
     cargo local-pins check       # refuse a staged or committed Cargo.lock a patch rewrote
 
 `NAME` is a repository (its URL's last segment) or a crate; with none, the

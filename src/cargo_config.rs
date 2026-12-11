@@ -52,6 +52,39 @@ pub fn ensure_include(existing: Option<&str>) -> Result<Option<String>, CargoCon
     Ok(Some(doc.to_string()))
 }
 
+/// The config text with every include of [`PATCH_FILE`] taken out (and the
+/// `include` key with them when nothing else is left in it), or `None` when
+/// `existing` holds none. Comments and formatting are otherwise preserved.
+pub fn remove_include(existing: &str) -> Result<Option<String>, CargoConfigError> {
+    let mut doc: DocumentMut = existing
+        .parse()
+        .map_err(|e: toml_edit::TomlError| CargoConfigError::Parse(e.to_string()))?;
+    let Some(item) = doc.get_mut("include") else {
+        return Ok(None);
+    };
+    let drop_key = match item.as_value_mut() {
+        Some(Value::String(s)) => {
+            if s.value() != PATCH_FILE {
+                return Ok(None);
+            }
+            true
+        }
+        Some(Value::Array(a)) => {
+            if !a.iter().any(names_patch_file) {
+                return Ok(None);
+            }
+            a.retain(|v| !names_patch_file(v));
+            a.fmt();
+            a.is_empty()
+        }
+        _ => return Ok(None),
+    };
+    if drop_key {
+        doc.remove("include");
+    }
+    Ok(Some(doc.to_string()))
+}
+
 fn names_patch_file(v: &Value) -> bool {
     match v {
         Value::String(s) => s.value() == PATCH_FILE,
@@ -146,6 +179,45 @@ mod tests {
             "include = [{ path = \"local-pins.toml\" }]\n",
         ] {
             assert_eq!(ensure_include(Some(existing)).unwrap(), None, "{existing}");
+        }
+    }
+
+    #[test]
+    fn test_remove_include_drops_the_key_when_it_held_only_ours() {
+        let added = ensure_include(Some("[build]\njobs = 2\n"))
+            .unwrap()
+            .unwrap();
+
+        let out = remove_include(&added).unwrap().unwrap();
+
+        assert!(!out.contains("include"), "{out}");
+        assert!(out.contains("jobs = 2"), "{out}");
+    }
+
+    #[test]
+    fn test_remove_include_keeps_the_others_in_an_array() {
+        let added = ensure_include(Some("include = [\"a.toml\"]\n"))
+            .unwrap()
+            .unwrap();
+
+        let out = remove_include(&added).unwrap().unwrap();
+
+        assert_eq!(includes(&out), vec!["a.toml"]);
+    }
+
+    #[test]
+    fn test_remove_include_drops_a_string_include_of_ours() {
+        let out = remove_include("include = \"local-pins.toml\"\n")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(out.trim(), "");
+    }
+
+    #[test]
+    fn test_remove_include_without_ours_is_none() {
+        for existing in ["", "include = \"a.toml\"\n", "include = [\"a.toml\"]\n"] {
+            assert_eq!(remove_include(existing).unwrap(), None, "{existing}");
         }
     }
 

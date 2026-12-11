@@ -267,6 +267,20 @@ fn test_the_every_project_entry_is_the_last_label_rule() {
 }
 
 #[test]
+fn test_a_label_matching_a_checkout_and_its_worktrees_chooses_the_primary() {
+    let f = Fx::new();
+    // `dep` matches dep/main and its linked worktree dep/feature-x.
+    f.config("[local.\"*\"]\ndep = \"dep\"\n");
+    unpair(&f);
+
+    let shown = f.show(&[]);
+
+    let dep = row(&shown, "dep");
+    assert_eq!(dep["rule"], "primary", "{shown}");
+    assert_eq!(dep["checkout"]["label"], "dep/main");
+}
+
+#[test]
 fn test_a_detached_consumer_head_does_not_pair() {
     let f = Fx::new();
     f.config("[local.\"*\"]\ndep = \"dep/main\"\n");
@@ -417,7 +431,9 @@ fn test_repin_with_nothing_configured_and_no_patch_does_nothing_and_says_so() {
 fn test_repin_stage_skips_an_ambiguous_dependency_with_one_line_and_moves_the_rest() {
     let f = Fx::new();
     f.config("[local.\"*\"]\ndep = \"dep\"\nother = \"other/main\"\n");
-    // `dep` is ambiguous: no pairing, and the label `dep` matches two.
+    // `dep` is ambiguous: no pairing, and the label `dep` matches a second,
+    // independent clone besides dep/main and its own worktree.
+    clone(&f.dep_url, &f.search().join("elsewhere/dep"));
     unpair(&f);
     f.advance("other", "other/main");
 
